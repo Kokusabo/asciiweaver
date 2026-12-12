@@ -1,0 +1,617 @@
+"""Dock panels."""
+from dataclasses import fields
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDockWidget, QDoubleSpinBox, QFormLayout,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
+                               QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from . import draw, particles
+from .canvas import qcolor, render_image
+from .model import ANSI16, XTERM256
+
+
+def dock(title, name, widget):
+    d = QDockWidget(title)
+    d.setObjectName(name)
+    d.setWidget(widget)
+    return d
+
+
+def button(text, slot, tip=None):
+    b = QToolButton()
+    b.setText(text)
+    b.setAutoRaise(True)
+    if tip:
+        b.setToolTip(tip)
+    b.clicked.connect(slot)
+    return b
+
+
+def row(*widgets):
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(2)
+    for x in widgets:
+        lay.addWidget(x)
+    lay.addStretch()
+    return w
+
+
+class ToolsPanel(QWidget):
+    def __init__(self, actions):
+        super().__init__()
+        lay = QGridLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(2)
+        for i, a in enumerate(actions):
+            b = QToolButton()
+            b.setDefaultAction(a)
+            b.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            lay.addWidget(b, i // 2, i % 2)
+        lay.setRowStretch(len(actions) // 2 + 1, 1)
+
+
+# option key -> tools it applies to
+OPTION_TOOLS = {
+    'size': {'pencil', 'eraser', 'spray', 'shade'},
+    'round': {'pencil', 'eraser', 'shade'},
+    'fill': {'rect', 'ellipse'},
+    'line_mode': {'line'},
+    'box': {'line', 'rect', 'connector', 'textbox'},
+    'contiguous': {'fill'},
+    'match': {'fill'},
+    'heads': {'connector'},
+    'density': {'spray'},
+    'ramp': {'shade'},
+}
+
+
+class ToolOptionsPanel(QWidget):
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        o = ed.opts
+        self.form = QFormLayout(self)
+        self.widgets = {}
+
+        def spin(key, lo, hi):
+            s = QSpinBox()
+            s.setRange(lo, hi)
+            s.setValue(o[key])
+            s.valueChanged.connect(lambda v: o.__setitem__(key, v))
+            return s
+
+        def combo(key, items):
+            c = QComboBox()
+            for label, val in items:
+                c.addItem(label, val)
+            c.setCurrentIndex([v for _, v in items].index(o[key]))
+            c.currentIndexChanged.connect(lambda i: o.__setitem__(key, c.itemData(i)))
+            return c
+
+        self.add('size', 'Size', spin('size', 1, 30))
+        self.add('round', 'Shape', combo('round', [('Square', False), ('Round', True)]))
+        fill = QCheckBox('Filled')
+        fill.toggled.connect(lambda v: o.__setitem__('fill', v))
+        self.add('fill', 'Fill', fill)
+        self.add('line_mode', 'Line chars', combo('line_mode', [('Brush char', 'char'), ('Auto - | / \\', 'auto'),
+                                                                ('Box lines', 'box')]))
+        self.add('box', 'Box style', combo('box', [('None (brush char)', 'none')] + [(s.title(), s) for s in draw.BOX_STYLES]))
+        self.add('contiguous', 'Fill mode', combo('contiguous', [('Contiguous', True), ('Global', False)]))
+        self.add('match', 'Match', combo('match', [('Char + colors', 'both'), ('Char', 'char'), ('Colors', 'color')]))
+        self.add('heads', 'Arrowheads', combo('heads', [('End', 'end'), ('Both', 'both'), ('None', 'none')]))
+        self.add('density', 'Density', spin('density', 1, 50))
+        ramp = QLineEdit(o['ramp'])
+        ramp.textChanged.connect(lambda t: o.__setitem__('ramp', t or draw.SHADE_RAMP))
+        self.add('ramp', 'Shade ramp', ramp)
+        self.none = QLabel('No options for this tool')
+        self.form.addRow(self.none)
+        ed.stateChanged.connect(self.sync)
+        self.sync()
+
+    def add(self, key, label, w):
+        self.widgets[key] = w
+        self.form.addRow(label, w)
+
+    def sync(self):
+        name = self.ed.tool.name if self.ed.tool else ''
+        any_ = False
+        for key, w in self.widgets.items():
+            vis = name in OPTION_TOOLS[key]
+            any_ |= vis
+            self.form.setRowVisible(w, vis)
+        self.form.setRowVisible(self.none, not any_)
+        size = self.widgets['size']
+        if size.value() != self.ed.opts['size']:
+            size.setValue(self.ed.opts['size'])
+
+
+CHAR_SETS = {
+    'ASCII': ''.join(chr(c) for c in range(33, 127)),
+    'Box': '─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬━┃┏┓┗┛┣┫┳┻╋╭╮╰╯╱╲╳╴╵╶╷',
+    'Blocks/Shades': '█▀▄▌▐░▒▓▖▗▘▝▙▚▛▜▞▟▁▂▃▄▅▆▇▉▊▋▍▎▏',
+    'Geometric': '■□▪▫▲△▶▷▼▽◀◁◆◇○●◎◐◑◒◓◢◣◤◥★☆♦♥♠♣',
+    'Arrows': '←↑→↓↔↕↖↗↘↙⇐⇑⇒⇓⇔⇕',
+    'Symbols': '·•°±×÷¤§¶©®™µ¢£¥€‰♪♫☺☻☼♀♂✓✗∞≈≠≤≥∑√∫∆Ωπαβγδθλσφψω',
+    'Braille': ''.join(chr(c) for c in range(0x2801, 0x2900)),
+    'Recent': '',
+}
+
+
+class CharsPanel(QWidget):
+    def __init__(self, ed, family):
+        super().__init__()
+        self.ed = ed
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        top = QHBoxLayout()
+        self.cur = QLabel()
+        self.cur.setMinimumWidth(36)
+        self.cur.setAlignment(Qt.AlignCenter)
+        self.cur.setStyleSheet('font-size: 22px; border: 1px solid palette(mid);')
+        self.cat = QComboBox()
+        self.cat.addItems(list(CHAR_SETS))
+        self.entry = QLineEdit()
+        self.entry.setPlaceholderText('char or U+2588')
+        self.entry.returnPressed.connect(self.enter)
+        top.addWidget(self.cur)
+        top.addWidget(self.cat, 1)
+        top.addWidget(self.entry, 1)
+        lay.addLayout(top)
+        self.list = QListWidget()
+        self.list.setViewMode(QListView.IconMode)
+        self.list.setFlow(QListView.LeftToRight)
+        self.list.setWrapping(True)
+        self.list.setResizeMode(QListView.Adjust)
+        self.list.setMovement(QListView.Static)
+        self.list.setGridSize(QSize(26, 26))
+        self.list.setUniformItemSizes(True)
+        f = QFont(family)
+        f.setPixelSize(16)
+        self.list.setFont(f)
+        self.list.itemClicked.connect(lambda it: ed.set_char(it.text()))
+        lay.addWidget(self.list, 1)
+        self.cat.currentTextChanged.connect(self.fill)
+        ed.stateChanged.connect(self.sync)
+        self.fill()
+        self.sync()
+
+    def fill(self):
+        self.list.clear()
+        name = self.cat.currentText()
+        chars = ''.join(self.ed.recent) if name == 'Recent' else CHAR_SETS[name]
+        for ch in chars:
+            it = QListWidgetItem(ch)
+            it.setTextAlignment(Qt.AlignCenter)
+            it.setToolTip(f'U+{ord(ch):04X}')
+            self.list.addItem(it)
+
+    def enter(self):
+        t = self.entry.text().strip()
+        if t.upper().startswith('U+'):
+            try:
+                cp = int(t[2:], 16)
+                t = chr(cp) if cp >= 32 and chr(cp).isprintable() else ''
+            except (ValueError, OverflowError):
+                t = ''
+        if t and t[0].isprintable():
+            self.ed.set_char(t[0])
+        else:
+            self.ed.message.emit('Not a printable character')
+
+    def sync(self):
+        self.cur.setText(self.ed.ch)
+        if self.cat.currentText() == 'Recent' and self.list.count() != len(self.ed.recent):
+            self.fill()
+
+
+class PaletteGrid(QWidget):
+    CELL = 14
+
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        self.set_palette(ANSI16)
+
+    def set_palette(self, colors):
+        self.colors = colors
+        self.cols = 8 if len(colors) == 16 else 16
+        self.setFixedSize(self.cols * self.CELL, -(-len(colors) // self.cols) * self.CELL)
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        for i, c in enumerate(self.colors):
+            p.fillRect((i % self.cols) * self.CELL, (i // self.cols) * self.CELL, self.CELL - 1, self.CELL - 1,
+                       qcolor(c, None))
+
+    def mousePressEvent(self, ev):
+        i = int(ev.position().y()) // self.CELL * self.cols + int(ev.position().x()) // self.CELL
+        if 0 <= i < len(self.colors):
+            if ev.button() == Qt.RightButton:
+                self.ed.set_colors(bg=self.colors[i])
+            else:
+                self.ed.set_colors(fg=self.colors[i])
+
+
+class ColorsPanel(QWidget):
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.fg_btn = QPushButton()
+        self.bg_btn = QPushButton()
+        self.fg_btn.clicked.connect(lambda: self.choose('fg'))
+        self.bg_btn.clicked.connect(lambda: self.choose('bg'))
+        g = QGridLayout()
+        g.addWidget(QLabel('FG'), 0, 0)
+        g.addWidget(self.fg_btn, 0, 1)
+        g.addWidget(button('none', lambda: ed.set_colors(fg=None), 'Default foreground'), 0, 2)
+        g.addWidget(QLabel('BG'), 1, 0)
+        g.addWidget(self.bg_btn, 1, 1)
+        g.addWidget(button('none', lambda: ed.set_colors(bg=None), 'Transparent background'), 1, 2)
+        g.addWidget(button('⇅ swap', lambda: ed.set_colors(fg=ed.bg, bg=ed.fg), 'Swap colors (X)'), 0, 3, 2, 1)
+        g.setColumnStretch(1, 1)
+        lay.addLayout(g)
+        self.pal = QComboBox()
+        self.pal.addItems(['ANSI 16', 'xterm 256'])
+        self.grid = PaletteGrid(ed)
+        self.pal.currentIndexChanged.connect(lambda i: self.grid.set_palette(ANSI16 if i == 0 else XTERM256))
+        lay.addWidget(self.pal)
+        lay.addWidget(self.grid, 0, Qt.AlignHCenter)
+        lay.addWidget(QLabel('Left click: FG · Right click: BG'))
+        self.masks = {}
+        boxes = []
+        for key, label in (('ch', 'Char'), ('fg', 'FG'), ('bg', 'BG')):
+            cb = QCheckBox(label)
+            cb.setChecked(ed.mask[key])
+            cb.toggled.connect(lambda v, k=key: ed.mask.__setitem__(k, v))
+            self.masks[key] = cb
+            boxes.append(cb)
+        lay.addWidget(QLabel('Apply:'))
+        lay.addWidget(row(*boxes))
+        lay.addStretch()
+        ed.stateChanged.connect(self.sync)
+        self.sync()
+
+    def choose(self, which):
+        cur = getattr(self.ed, which)
+        c = QColorDialog.getColor(qcolor(cur, QColor('white')), self, 'Foreground' if which == 'fg' else 'Background')
+        if c.isValid():
+            self.ed.set_colors(**{which: (c.red() << 16) | (c.green() << 8) | c.blue()})
+
+    def sync(self):
+        for b, c in ((self.fg_btn, self.ed.fg), (self.bg_btn, self.ed.bg)):
+            if c is None:
+                b.setText('default' if b is self.fg_btn else 'transparent')
+                b.setStyleSheet('')
+            else:
+                b.setText(f'#{c:06x}')
+                lum = ((c >> 16) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
+                b.setStyleSheet(f'background:#{c:06x}; color:{"black" if lum > 128 else "white"};')
+
+
+class LayersPanel(QWidget):
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(['Show', 'Lock', 'Name'])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnWidth(0, 44)
+        self.tree.setColumnWidth(1, 40)
+        self.tree.itemClicked.connect(self.item_clicked)
+        self.tree.currentItemChanged.connect(lambda it, _: it and ed.set_layer(it.data(2, Qt.UserRole)))
+        self.tree.itemDoubleClicked.connect(lambda it, col: self.rename())
+        lay.addWidget(self.tree, 1)
+        lay.addWidget(row(button('+', ed.add_layer, 'Add layer'), button('Dup', ed.duplicate_layer, 'Duplicate layer'),
+                          button('Del', ed.delete_layer, 'Delete layer'), button('Merge↓', ed.merge_down, 'Merge down'),
+                          button('▲', lambda: ed.move_layer(1), 'Move up'),
+                          button('▼', lambda: ed.move_layer(-1), 'Move down'),
+                          button('Rename', self.rename)))
+        ed.structureChanged.connect(self.rebuild)
+        ed.stateChanged.connect(self.select_current)
+        self.rebuild()
+
+    def rebuild(self):
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        for i in reversed(range(len(self.ed.doc.layers))):  # top layer first
+            l = self.ed.doc.layers[i]
+            it = QTreeWidgetItem(['●' if l.visible else '○', '■' if l.locked else '□', l.name])
+            it.setTextAlignment(0, Qt.AlignCenter)
+            it.setTextAlignment(1, Qt.AlignCenter)
+            it.setToolTip(0, 'Click to show/hide')
+            it.setToolTip(1, 'Click to lock/unlock')
+            it.setData(2, Qt.UserRole, i)
+            self.tree.addTopLevelItem(it)
+        self.tree.blockSignals(False)
+        self.select_current()
+
+    def select_current(self):
+        self.tree.blockSignals(True)
+        n = len(self.ed.doc.layers)
+        it = self.tree.topLevelItem(n - 1 - self.ed.layer)
+        if it:
+            self.tree.setCurrentItem(it)
+        self.tree.blockSignals(False)
+
+    def item_clicked(self, it, col):
+        i = it.data(2, Qt.UserRole)
+        l = self.ed.doc.layers[i]
+        # deferred: the command rebuilds this tree, which must not happen inside its own click signal
+        if col == 0:
+            QTimer.singleShot(0, lambda: self.ed.set_layer_attr(i, visible=not l.visible))
+        elif col == 1:
+            QTimer.singleShot(0, lambda: self.ed.set_layer_attr(i, locked=not l.locked))
+
+    def rename(self):
+        l = self.ed.doc.layers[self.ed.layer]
+        name, ok = QInputDialog.getText(self, 'Rename Layer', 'Name:', text=l.name)
+        if ok and name.strip():
+            self.ed.set_layer_attr(self.ed.layer, name=name.strip()[:200])
+
+
+class TimelinePanel(QWidget):
+    def __init__(self, ed, canvas):
+        super().__init__()
+        self.ed, self.canvas = ed, canvas
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.list = QListWidget()
+        self.list.setViewMode(QListView.IconMode)
+        self.list.setFlow(QListView.LeftToRight)
+        self.list.setWrapping(False)
+        self.list.setMovement(QListView.Static)
+        self.list.setIconSize(QSize(96, 48))
+        self.list.setFixedHeight(96)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.list.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.list.currentRowChanged.connect(lambda r: r >= 0 and ed.set_frame(r))
+        lay.addWidget(self.list)
+        self.play_btn = button('▶ Play', self.toggle_play, 'Play/pause (P)')
+        self.loop = QCheckBox('Loop')
+        self.loop.setChecked(True)
+        self.fps = QSpinBox()
+        self.fps.setRange(1, 60)
+        self.fps.setValue(10)
+        self.fps.setSuffix(' fps')
+        self.dur = QSpinBox()
+        self.dur.setRange(10, 60000)
+        self.dur.setSuffix(' ms')
+        self.dur.editingFinished.connect(lambda: ed.set_duration(self.dur.value()))
+        self.onion = QCheckBox('Onion skin')
+        self.onion.toggled.connect(self.set_onion)
+        self.label = QLabel()
+        lay.addWidget(row(button('+', ed.add_frame, 'Add frame'),
+                          button('Dup', lambda: ed.add_frame(True), 'Duplicate frame'),
+                          button('Del', ed.delete_frame, 'Delete frame'),
+                          button('◀', lambda: ed.move_frame(-1), 'Move frame left'),
+                          button('▶', lambda: ed.move_frame(1), 'Move frame right'),
+                          self.play_btn, self.loop, self.fps,
+                          button('Set all', lambda: ed.set_duration(round(1000 / self.fps.value()), True),
+                                 'Set every frame duration from FPS'),
+                          QLabel('Frame:'), self.dur, self.onion, self.label))
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.tick)
+        self.thumb_timer = QTimer(self)
+        self.thumb_timer.setSingleShot(True)
+        self.thumb_timer.setInterval(300)
+        self.thumb_timer.timeout.connect(self.update_current_thumb)
+        ed.structureChanged.connect(self.rebuild)
+        ed.changed.connect(self.thumb_timer.start)
+        ed.stateChanged.connect(self.sync)
+        self.rebuild()
+
+    def set_onion(self, v):
+        self.canvas.onion = v
+        self.canvas.update()
+
+    def thumb(self, i):
+        img = render_image(self.ed.composite(i), self.canvas.family, 6, self.canvas.ink, self.canvas.paper)
+        pm = QPixmap.fromImage(img).scaled(96, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return QIcon(pm)
+
+    def rebuild(self):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for i in range(len(self.ed.doc.frames)):
+            self.list.addItem(QListWidgetItem(self.thumb(i), str(i + 1)))
+        self.list.blockSignals(False)
+        self.sync()
+
+    def update_current_thumb(self):
+        it = self.list.item(self.ed.frame)
+        if it:
+            it.setIcon(self.thumb(self.ed.frame))
+
+    def sync(self):
+        n = len(self.ed.doc.frames)
+        if self.list.count() != n:
+            self.rebuild()
+            return
+        self.list.blockSignals(True)
+        self.list.setCurrentRow(self.ed.frame)
+        self.list.blockSignals(False)
+        self.dur.setValue(self.ed.doc.frames[self.ed.frame].duration_ms)
+        self.label.setText(f'{self.ed.frame + 1}/{n}')
+
+    def toggle_play(self):
+        if self.timer.isActive():
+            self.timer.stop()
+            self.play_btn.setText('▶ Play')
+        else:
+            self.ed.flush()
+            self.play_btn.setText('⏸ Pause')
+            self.timer.start(self.ed.doc.frames[self.ed.frame].duration_ms)
+
+    def tick(self):
+        nxt = self.ed.frame + 1
+        if nxt >= len(self.ed.doc.frames):
+            if not self.loop.isChecked():
+                self.toggle_play()
+                return
+            nxt = 0
+        self.ed.set_frame(nxt)
+        self.timer.start(self.ed.doc.frames[self.ed.frame].duration_ms)
+
+
+class ParticlesPanel(QWidget):
+    def __init__(self, ed, canvas, place):
+        super().__init__()
+        self.ed, self.canvas = ed, canvas
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.preset = QComboBox()
+        self.preset.addItems(particles.PRESETS)
+        lay.addWidget(row(self.preset, button('Add', self.add, 'Add emitter from preset'),
+                          button('Remove', self.remove), button('Place (K)', place, 'Place/drag the emitter on the canvas')))
+        self.list = QListWidget()
+        self.list.setMaximumHeight(90)
+        self.list.currentRowChanged.connect(self.select)
+        lay.addWidget(self.list)
+        form = QFormLayout()
+        form.setVerticalSpacing(2)
+        self.widgets = {}
+        for f in fields(particles.Emitter):
+            if f.name == 'shape':
+                w = QComboBox()
+                w.addItems(['point', 'line', 'area'])
+                w.currentTextChanged.connect(lambda v, k=f.name: self.set(k, v))
+            elif f.name == 'char_mode':
+                w = QComboBox()
+                w.addItems(['age', 'random'])
+                w.currentTextChanged.connect(lambda v, k=f.name: self.set(k, v))
+            elif f.name.startswith('color'):
+                w = QPushButton()
+                w.clicked.connect(lambda _=False, k=f.name: self.pick_color(k))
+            elif f.type in (str, 'str'):
+                w = QLineEdit()
+                w.textEdited.connect(lambda v, k=f.name: self.set(k, v))
+            elif f.type in (int, 'int'):
+                w = QSpinBox()
+                w.setRange(-1000 if f.name in ('x', 'y') else 0, 1000)
+                w.valueChanged.connect(lambda v, k=f.name: self.set(k, v))
+            else:
+                w = QDoubleSpinBox()
+                w.setRange(-1000, 1000)
+                w.setDecimals(2)
+                w.valueChanged.connect(lambda v, k=f.name: self.set(k, v))
+            self.widgets[f.name] = w
+            form.addRow(f.name.replace('_', ' ').capitalize(), w)
+        holder = QWidget()
+        holder.setLayout(form)
+        sa = QScrollArea()
+        sa.setWidget(holder)
+        sa.setWidgetResizable(True)
+        lay.addWidget(sa, 1)
+        self.seed, self.fps, self.frames = QSpinBox(), QSpinBox(), QSpinBox()
+        self.seed.setRange(0, 999999)
+        self.fps.setRange(1, 60)
+        self.fps.setValue(12)
+        self.frames.setRange(1, 1000)
+        self.frames.setValue(24)
+        self.target = QComboBox()
+        self.target.addItems(['New "Particles" layer', 'Current layer'])
+        self.play_btn = button('▶ Preview', self.toggle_preview)
+        lay.addWidget(row(QLabel('Seed'), self.seed, QLabel('FPS'), self.fps, self.play_btn))
+        lay.addWidget(row(QLabel('Bake'), self.frames, QLabel('frames to'), self.target))
+        lay.addWidget(row(button('Bake', self.bake, 'Bake frames into the animation')))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.step)
+        ed.emittersChanged.connect(self.refresh)
+        self.refresh()
+
+    def current(self):
+        i = self.ed.emitter_index
+        return self.ed.emitters[i] if 0 <= i < len(self.ed.emitters) else None
+
+    def add(self):
+        self.ed.emitters.append(particles.preset(self.preset.currentText(), self.ed.doc.w, self.ed.doc.h))
+        self.ed.emitter_index = len(self.ed.emitters) - 1
+        self.ed.emittersChanged.emit()
+
+    def remove(self):
+        if self.current():
+            del self.ed.emitters[self.ed.emitter_index]
+            self.ed.emitter_index = min(self.ed.emitter_index, len(self.ed.emitters) - 1)
+            self.ed.emittersChanged.emit()
+
+    def select(self, i):
+        self.ed.emitter_index = i
+        self.load_form()
+        self.canvas.update()
+
+    def set(self, key, v):
+        e = self.current()
+        if e and getattr(e, key) != v:
+            setattr(e, key, v)
+            if key == 'name':
+                self.list.currentItem().setText(v)
+            self.canvas.update()
+
+    def pick_color(self, key):
+        e = self.current()
+        if e:
+            c = QColorDialog.getColor(qcolor(getattr(e, key), None), self, key)
+            if c.isValid():
+                self.set(key, (c.red() << 16) | (c.green() << 8) | c.blue())
+                self.load_form()
+
+    def refresh(self):
+        self.list.blockSignals(True)
+        self.list.clear()
+        for e in self.ed.emitters:
+            self.list.addItem(e.name)
+        self.list.setCurrentRow(self.ed.emitter_index)
+        self.list.blockSignals(False)
+        self.load_form()
+
+    def load_form(self):
+        e = self.current()
+        for k, w in self.widgets.items():
+            w.setEnabled(e is not None)
+            if e is None:
+                continue
+            v = getattr(e, k)
+            w.blockSignals(True)
+            if isinstance(w, QComboBox):
+                w.setCurrentText(v)
+            elif isinstance(w, QPushButton):
+                w.setText(f'#{v:06x}')
+                w.setStyleSheet(f'background:#{v:06x}; color:{"black" if (v >> 8 & 255) > 128 else "white"};')
+            elif isinstance(w, QLineEdit):
+                w.setText(v)
+            else:
+                w.setValue(v)
+            w.blockSignals(False)
+
+    def toggle_preview(self):
+        if self.timer.isActive():
+            self.timer.stop()
+            self.play_btn.setText('▶ Preview')
+            self.canvas.particle_cells = {}
+            self.canvas.update()
+        else:
+            self.system = particles.System(self.ed.emitters, self.seed.value(), self.fps.value())
+            self.timer.start(round(1000 / self.fps.value()))
+            self.play_btn.setText('■ Stop')
+
+    def step(self):
+        self.system.step()
+        self.canvas.particle_cells = self.system.cells(self.ed.doc.w, self.ed.doc.h)
+        self.canvas.update()
+
+    def bake(self):
+        if self.timer.isActive():
+            self.toggle_preview()
+        self.ed.bake_particles(self.frames.value(), self.seed.value(), self.fps.value(), self.target.currentIndex() == 0)

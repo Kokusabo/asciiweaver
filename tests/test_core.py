@@ -1,0 +1,401 @@
+import os
+import random
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from ascii_studio import convert, draw, fileio, particles
+from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, apply_diff, composite, diff, nearest, XTERM256
+
+
+class TestModel(unittest.TestCase):
+    def test_composite_rules(self):
+        layers = [Layer('bottom'), Layer('mid'), Layer('top')]
+        g0, g1, g2 = Grid(4, 1), Grid(4, 1), Grid(4, 1)
+        g0.cells = [('a', 1, 10), ('b', 1, None), ('c', None, None), ('d', None, 7)]
+        g1.cells = [(' ', None, None), ('X', 2, None), (' ', None, 20), EMPTY]
+        g2.cells = [EMPTY, EMPTY, EMPTY, ('Z', 3, None)]
+        out = composite(layers, Frame(100, [g0, g1, g2])).cells
+        self.assertEqual(out[0], ('a', 1, 10))          # space on top is transparent
+        self.assertEqual(out[1], ('X', 2, None))        # upper char wins
+        self.assertEqual(out[2], (' ', None, 20))       # bg-only cell hides char below
+        self.assertEqual(out[3], ('Z', 3, 7))           # bg comes from first cell with bg
+        layers[1].visible = False
+        self.assertEqual(composite(layers, Frame(100, [g0, g1, g2])).cells[1], ('b', 1, None))
+
+    def test_diff_apply_undo(self):
+        a = [EMPTY] * 5
+        b = list(a)
+        b[2] = ('x', 1, None)
+        d = diff(a, b)
+        self.assertEqual(d, [(2, EMPTY, ('x', 1, None))])
+        c = list(a)
+        apply_diff(c, d)
+        self.assertEqual(c, b)
+        apply_diff(c, d, undo=True)
+        self.assertEqual(c, a)
+
+    def test_resize_and_layers(self):
+        doc = Document(4, 3)
+        doc.frames[0].grids[0].set(0, 0, ('q', None, None))
+        doc.add_layer('L2')
+        doc.resize(6, 5, 1, 1)
+        self.assertEqual(len(doc.frames[0].grids), 2)
+        self.assertEqual(doc.frames[0].grids[0].get(1, 1)[0], 'q')
+
+    def test_nearest(self):
+        self.assertEqual(nearest(0xff0000, XTERM256[:16]), 9)
+        self.assertEqual(XTERM256[nearest(0x5f87af, XTERM256)], 0x5f87af)
+
+
+class TestDraw(unittest.TestCase):
+    def test_line_endpoints(self):
+        for a, b in [((0, 0), (10, 3)), ((7, 9), (1, 2)), ((3, 3), (3, 3)), ((0, 5), (0, 0))]:
+            pts = draw.line(*a, *b)
+            self.assertEqual(pts[0], a)
+            self.assertEqual(pts[-1], b)
+            self.assertEqual(len(pts), max(abs(a[0] - b[0]), abs(a[1] - b[1])) + 1)
+
+    def _draw_box(self, g, x0, y0, x1, y1, style='single'):
+        for (x, y), m in draw.path_masks(draw.rect_path(x0, y0, x1, y1), closed=True).items():
+            g.set(x, y, (draw.join(g.get(x, y)[0], m, style), None, None))
+
+    def test_box_autojoin(self):
+        g = Grid(12, 8)
+        self._draw_box(g, 0, 0, 4, 4)
+        self.assertEqual(g.get(0, 0)[0], '┌')
+        self.assertEqual(g.get(4, 4)[0], '┘')
+        self._draw_box(g, 2, 2, 7, 6)
+        self.assertEqual(g.get(4, 2)[0], '┼')
+        g2 = Grid(12, 8)
+        self._draw_box(g2, 0, 0, 4, 4)
+        self._draw_box(g2, 4, 1, 8, 3)
+        self.assertEqual(g2.get(4, 1)[0], '├')
+        self.assertEqual(g2.get(4, 3)[0], '├')
+        self.assertEqual(draw.join('─', draw.N | draw.S, 'double'), '╬')
+
+    def test_ascii_box(self):
+        self.assertEqual(draw.join('-', draw.N | draw.S, 'ascii'), '+')
+        self.assertEqual(draw.box_char('ascii', draw.E | draw.W), '-')
+
+    def test_flood_bounds(self):
+        g = Grid(5, 5)
+        for y in range(5):
+            g.set(2, y, ('#', None, None))
+        left = draw.flood(g, 0, 0)
+        self.assertEqual(len(left), 10)
+        self.assertTrue(all(i % 5 < 2 for i in left))
+        self.assertEqual(len(draw.flood(g, 0, 0, contiguous=False)), 20)
+        self.assertEqual(draw.flood(g, 9, 9), [])
+        g.set(4, 4, (' ', 5, None))
+        self.assertEqual(len(draw.flood(g, 0, 0, match='char', contiguous=False)), 20)
+        self.assertEqual(len(draw.flood(g, 0, 0, match='color', contiguous=False)), 24)
+
+    def test_mirror_maps(self):
+        self.assertEqual(draw.mirror_char('/'), '\\')
+        self.assertEqual(draw.mirror_char('┌'), '┐')
+        self.assertEqual(draw.mirror_char('▀', horizontal=False), '▄')
+        self.assertEqual(draw.mirror_char('┌', horizontal=False), '└')
+        self.assertEqual(draw.mirror_char('⠁'), '⠈')
+        self.assertEqual(draw.mirror_char('⠁', horizontal=False), '⡀')
+        for m in (draw.MIRROR_H, draw.MIRROR_V):
+            for a, b in m.items():
+                self.assertEqual(m[b], a)
+        cells = [('/', 1, None), ('a', None, None)]
+        self.assertEqual(draw.flip_cells(cells, 2, 1), [('a', None, None), ('\\', 1, None)])
+
+    def test_text_layout(self):
+        rows = draw.layout_text('hello world foo', 9, align='left', border='single', padding=0)
+        self.assertEqual(rows[0], '┌───────┐')
+        self.assertEqual(rows[1], '│hello  │')
+        self.assertEqual(rows[2], '│world  │')
+        self.assertEqual(rows[3], '│foo    │')
+        self.assertEqual(len(rows), 5)
+        rows = draw.layout_text('ab', 6, height=5, align='right', valign='bottom')
+        self.assertEqual(rows, ['      '] * 4 + ['    ab'])
+        rows = draw.layout_text('x', 7, height=3, align='center', valign='middle', padding=1)
+        self.assertEqual(rows[1], '   x   ')
+        self.assertTrue(all(len(r) == 7 for r in rows))
+
+    def test_shapes(self):
+        self.assertEqual(len(draw.rect(0, 0, 3, 2)), 10)
+        self.assertEqual(len(draw.rect(0, 0, 3, 2, fill=True)), 12)
+        e = draw.ellipse(0, 0, 10, 6, fill=True)
+        self.assertIn((5, 3), e)
+        self.assertNotIn((0, 0), e)
+        self.assertLess(len(draw.ellipse(0, 0, 10, 6)), len(e))
+        pts = draw.elbow(0, 0, 3, 2)
+        self.assertEqual(pts[0], (0, 0))
+        self.assertEqual(pts[-1], (3, 2))
+        con = draw.connector(0, 0, 3, 2)
+        self.assertEqual(con[(3, 0)], '┐')
+        self.assertEqual(con[(3, 2)], '▼')
+        self.assertEqual(draw.shade_step(' '), '░')
+        self.assertEqual(draw.shade_step('█'), '█')
+        self.assertEqual(draw.shade_step('▒', up=False), '░')
+        self.assertTrue(all(abs(x - 5) <= 3 for x, _ in draw.spray(5, 5, 3, 50, random.Random(1))))
+        self.assertEqual(draw.auto_line_char(10, 0), '-')
+        self.assertEqual(draw.auto_line_char(0, 5), '|')
+        self.assertEqual(draw.auto_line_char(4, -2), '/')
+
+
+class TestFileIO(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+
+    def sample_doc(self):
+        doc = Document(6, 3)
+        g = doc.frames[0].grids[0]
+        g.set(0, 0, ('A', 0xff0000, None))
+        g.set(1, 0, ('█', None, 0x0000ff))
+        g.set(2, 1, ('┼', 0x00ff00, 0x123456))
+        doc.add_layer('Top')
+        doc.frames[0].grids[1].set(5, 2, ('z', None, None))
+        doc.frames.append(Frame(250, [g.copy(), Grid(6, 3)]))
+        doc.layers[1].locked = True
+        return doc
+
+    def test_astudio_round_trip(self):
+        doc = self.sample_doc()
+        path = os.path.join(self.tmp, 'a.astudio')
+        fileio.save_astudio(doc, path)
+        doc2 = fileio.load_astudio(path)
+        self.assertEqual((doc2.w, doc2.h), (6, 3))
+        self.assertEqual([(l.name, l.visible, l.locked) for l in doc2.layers], [('Background', True, False), ('Top', True, True)])
+        self.assertEqual([f.duration_ms for f in doc2.frames], [100, 250])
+        for f1, f2 in zip(doc.frames, doc2.frames):
+            for g1, g2 in zip(f1.grids, f2.grids):
+                self.assertEqual(g1.cells, g2.cells)
+
+    def write(self, name, data):
+        path = os.path.join(self.tmp, name)
+        with open(path, 'wb') as f:
+            f.write(data)
+        return path
+
+    def test_bad_files_rejected(self):
+        import gzip
+        import json
+        good = fileio.doc_to_dict(self.sample_doc())
+
+        def variant(**patch):
+            d = json.loads(json.dumps(good))
+            for k, v in patch.items():
+                d[k] = v
+            return gzip.compress(json.dumps(d).encode())
+
+        bad = {
+            'notgzip': b'hello world',
+            'notjson': gzip.compress(b'{nope'),
+            'wrongformat': variant(format='other'),
+            'version': variant(version=2),
+            'toobig': variant(width=5000),
+            'zero': variant(height=0),
+            'strwidth': variant(width='6'),
+            'nolayers': variant(layers=[]),
+            'rowlen': variant(frames=[{'duration': 100, 'grids': [{'chars': ['abc'] * 3}, {'chars': ['      '] * 3}]}]),
+            'gridcount': variant(frames=[{'duration': 100, 'grids': [{'chars': ['      '] * 3}]}]),
+            'fglen': variant(frames=[{'duration': 100, 'grids': [{'chars': ['      '] * 3, 'fg': [1]}] * 2}]),
+            'fgval': variant(frames=[{'duration': 100, 'grids': [{'chars': ['      '] * 3, 'fg': [-1] * 18}] * 2}]),
+            'control': variant(frames=[{'duration': 100, 'grids': [{'chars': ['\x1b     '] * 3}] * 2}]),
+            'duration': variant(frames=[{'duration': 0, 'grids': [{'chars': ['      '] * 3}] * 2}]),
+            'list': gzip.compress(b'[1,2,3]'),
+        }
+        for name, data in bad.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    fileio.load_astudio(self.write(name + '.astudio', data))
+        with self.assertRaises(ValueError):
+            fileio.import_txt(b'x' * 1001)
+        with self.assertRaises(ValueError):
+            fileio.import_ansi(b'\x1b[2000Cx')
+
+    def test_txt_round_trip(self):
+        g = fileio.import_txt('ab\tc\n  ┌┐\n'.encode())
+        self.assertEqual((g.w, g.h), (9, 2))
+        self.assertEqual(g.get(8, 0)[0], 'c')
+        self.assertEqual(fileio.export_txt(g), 'ab      c\n  ┌┐\n')
+        self.assertEqual(fileio.import_txt(b'\xdb \xb0').rows()[0], '█ ░')  # CP437 fallback
+
+    def test_ansi_round_trip(self):
+        doc = self.sample_doc()
+        g = doc.frames[0].grids[0]
+        for mode in ('truecolor', '256', '16'):
+            out = fileio.import_ansi(fileio.export_ansi(g, mode).encode())
+            self.assertEqual(out.rows()[0][:2], g.rows()[0][:2])
+            self.assertEqual(out.get(2, 1)[0], '┼')
+            if mode == 'truecolor':
+                for y in range(g.h):
+                    for x in range(g.w):
+                        self.assertEqual(out.get(x, y) if x < out.w else EMPTY, g.get(x, y))
+        out = fileio.import_ansi(fileio.export_ansi(g, '16').encode())
+        self.assertEqual(out.get(0, 0), ('A', 0xff0000, None))
+        out = fileio.import_ansi(b'\x1b[1;31mR\x1b[0m\x1b[3Cx\x1b[44m \x1b[38;5;196mq')
+        self.assertEqual(out.get(0, 0), ('R', 0xff0000, None))
+        self.assertEqual(out.get(4, 0)[0], 'x')
+        self.assertEqual(out.get(5, 0), (' ', None, 0x0000ee))
+        self.assertEqual(out.get(6, 0), ('q', 0xff0000, 0x0000ee))
+
+
+SAMPLE_FLF = """flf2a$ 3 2 8 -1 1
+A tiny test font written for this test.
+$$@
+$$@
+$$@@
+ # @
+# #@
+###@@
+""" + "\n".join("x@\nx@\nx@@" for _ in range(34, 65)) + """
+/\\@
+|-|@
+| |@@
+"""
+
+
+class TestConvert(unittest.TestCase):
+    def test_gradient_ramp_order(self):
+        from PIL import Image
+        img = Image.new('RGB', (100, 20))
+        img.putdata([(x * 255 // 99,) * 3 for y in range(20) for x in range(100)])
+        ramp = convert.RAMPS['Standard']
+        g = convert.image_to_grid(img, width=40, ramp=ramp)
+        self.assertEqual(g.w, 40)
+        self.assertEqual(g.h, round(40 * 20 / 100 / 2))
+        idx = [ramp.index(c[0]) for c in g.cells[:40]]
+        self.assertEqual(idx, sorted(idx))
+        self.assertEqual(idx[0], 0)
+        self.assertEqual(idx[-1], len(ramp) - 1)
+        inv = convert.image_to_grid(img, width=40, ramp=ramp, invert=True)
+        self.assertEqual(inv.cells[0][0], '@')
+        dith = convert.image_to_grid(img, width=40, ramp=ramp, dither=True)
+        self.assertEqual(len(dith.cells), 40 * g.h)
+        for mode in convert.MODES:
+            self.assertEqual(convert.image_to_grid(img, width=40, mode=mode).w, 40)
+
+    def test_braille_bits(self):
+        from PIL import Image
+        img = Image.new('L', (2, 4), 0)
+        img.putpixel((0, 0), 255)   # dot 1
+        img.putpixel((1, 3), 255)   # dot 8
+        g = convert.image_to_grid(img, width=1, mode='braille', color=False)
+        self.assertEqual((g.w, g.h), (1, 1))
+        self.assertEqual(g.cells[0][0], chr(0x2800 + 0x01 + 0x80))
+        img = Image.new('L', (2, 4), 255)
+        self.assertEqual(convert.image_to_grid(img, width=1, mode='braille').cells[0][0], '⣿')
+
+    def test_halfblock_and_gif(self):
+        from PIL import Image
+        import io
+        img = Image.new('RGB', (2, 2))
+        img.putdata([(255, 0, 0), (255, 0, 0), (0, 0, 255), (0, 0, 255)])
+        g = convert.image_to_grid(img, width=2, mode='halfblock')
+        self.assertEqual(g.cells[0], ('▀', 0xff0000, 0x0000ff))
+        frames = [Image.new('RGB', (8, 8), (v, v, v)) for v in (0, 128, 255)]
+        buf = io.BytesIO()
+        frames[0].save(buf, 'GIF', save_all=True, append_images=frames[1:], duration=[50, 70, 90], loop=0)
+        buf.seek(0)
+        out = convert.gif_to_frames(Image.open(buf), width=8)
+        self.assertEqual(len(out), 3)
+        self.assertEqual([d for d, _ in out], [50, 70, 90])
+
+    def test_banner(self):
+        rows = convert.render_banner('HI', 'solid')
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows[0]), 11)
+        self.assertEqual(rows[0][0], '█')
+        self.assertEqual(len(convert.render_banner('HI', 'double')[0]), 22)
+        self.assertEqual(len(convert.render_banner('A\nB', 'hash')), 15)
+        self.assertEqual(len(convert.render_banner('HI', 'half-block')), 4)
+        self.assertEqual(len(convert.render_banner('HI', 'braille')), 2)
+        self.assertEqual(len(convert.render_banner('HI', 'outline')), 14)
+        self.assertEqual(len(convert.render_banner('HI', 'shadow')[0]), 12)
+        for style in convert.STYLES:
+            self.assertTrue(convert.render_banner('Az09!?', style))
+        self.assertEqual(set(len(g) for g in convert.FONT.values()), {7})
+        self.assertEqual(set(len(r) for g in convert.FONT.values() for r in g), {5})
+
+    def test_flf(self):
+        font = convert.parse_flf(SAMPLE_FLF)
+        self.assertEqual(font['height'], 3)
+        self.assertEqual(font['chars']['!'], [' # ', '# #', '###'])
+        self.assertEqual(font['chars'][' '], ['  '] * 3)
+        self.assertEqual(font['chars']['A'], ['/\\ ', '|-|', '| |'])
+        self.assertEqual(convert.render_figlet(font, '!A'), [' # /\\ ', '# #|-|', '###| |'])
+        for bad in ('', 'hello', 'flf2a$ x 2 8 -1 1', 'flf2a$ 500 2 8 -1 0\n'):
+            with self.assertRaises(ValueError):
+                convert.parse_flf(bad)
+        with self.assertRaises(ValueError):
+            convert.load_image(os.path.join(os.path.dirname(__file__), 'test_core.py'))
+
+
+class TestParticles(unittest.TestCase):
+    def test_determinism_by_seed(self):
+        def run(seed):
+            ems = [particles.preset(n, 80, 25) for n in particles.PRESETS]
+            return particles.bake(ems, 15, 80, 25, seed=seed)
+        a, b, c = run(7), run(7), run(8)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertTrue(any(a))
+
+    def test_bake_frame_count_and_bounds(self):
+        e = particles.Emitter(x=5, y=5, rate=50, speed=30, spread=360)
+        frames = particles.bake([e], 12, 10, 10)
+        self.assertEqual(len(frames), 12)
+        for f in frames:
+            for (x, y), (ch, fg, bg) in f.items():
+                self.assertTrue(0 <= x < 10 and 0 <= y < 10)
+                self.assertIn(ch, e.chars)
+
+    def test_burst_and_duration(self):
+        e = particles.Emitter(rate=0, burst=30, life=10, speed=0)
+        s = particles.System([e], 1)
+        s.step()
+        self.assertEqual(len(s.parts), 30)
+        s.step()
+        self.assertEqual(len(s.parts), 30)
+        e2 = particles.Emitter(rate=12, duration=0.5, life=0.1)
+        s2 = particles.System([e2], 1, fps=12)
+        for _ in range(30):
+            s2.step()
+        self.assertEqual(len(s2.parts), 0)
+
+    def test_gravity_pulls_down(self):
+        e = particles.Emitter(x=10, y=10, burst=1, rate=0, life=5, speed=0, gravity=10)
+        s = particles.System([e], 1)
+        for _ in range(10):
+            s.step()
+        self.assertGreater(s.parts[0][1], 10.5)
+
+
+class TestExports(unittest.TestCase):
+    def test_html_and_players(self):
+        import tempfile
+        doc = Document(4, 2)
+        doc.frames[0].grids[0].set(0, 0, ('<', 0xff0000, None))
+        doc.frames.append(Frame(200, [Grid(4, 2)]))
+        doc.frames[1].grids[0].set(1, 1, ('&', None, 0x00ff00))
+        h = fileio.export_html(composite(doc.layers, doc.frames[0]))
+        self.assertIn('<span style="color:#ff0000">&lt;</span>', h)
+        p = fileio.export_html_player(doc)
+        self.assertIn('background:#00ff00', p)
+        self.assertNotIn('</span>', p.split('<script>')[1])  # escaped inside the script
+        py = fileio.export_player_py(doc)
+        import ast
+        import json
+        tree = ast.parse(py)
+        call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, 'attr', '') == 'loads')
+        frames = json.loads(ast.literal_eval(call.args[0]))
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[1][0], 200)
+        d = tempfile.mkdtemp()
+        paths = fileio.export_frames_txt(doc, d, 'x')
+        self.assertEqual([os.path.basename(x) for x in paths], ['x_0001.txt', 'x_0002.txt'])
+        with open(paths[1], encoding='utf-8') as f:
+            self.assertEqual(f.read(), '\n &\n')
+
+
+if __name__ == '__main__':
+    unittest.main()

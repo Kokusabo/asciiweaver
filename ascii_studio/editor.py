@@ -1,0 +1,481 @@
+"""Editor hub: document, undo stack, current tool/brush/selection. Tools and panels talk through this."""
+import copy
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QUndoCommand, QUndoStack
+
+from . import draw, particles
+from .model import EMPTY, Document, Frame, Grid, Layer, apply_diff, composite, diff, is_opaque
+
+
+class CellsCommand(QUndoCommand):
+    def __init__(self, editor, grid, d, text):
+        super().__init__(text)
+        self.editor, self.grid, self.d, self.first = editor, grid, d, True
+
+    def redo(self):
+        if self.first:  # QUndoStack.push calls redo(), but the edit is already applied
+            self.first = False
+            return
+        apply_diff(self.grid.cells, self.d)
+        self.editor.changed.emit()
+
+    def undo(self):
+        apply_diff(self.grid.cells, self.d, undo=True)
+        self.editor.changed.emit()
+
+
+class DocCommand(QUndoCommand):
+    """Structural snapshot. Grids are shared by reference: safe because the stack is linear and
+    every op that rewrites cells structurally creates new Grid objects."""
+
+    def __init__(self, editor, before, after, text):
+        super().__init__(text)
+        self.editor, self.before, self.after, self.first = editor, before, after, True
+
+    def redo(self):
+        if self.first:
+            self.first = False
+            return
+        self.editor._restore(self.after)
+
+    def undo(self):
+        self.editor._restore(self.before)
+
+
+DEFAULT_OPTS = dict(size=1, round=False, fill=False, box='none', line_mode='char', contiguous=True,
+                    match='both', heads='end', density=6, ramp=draw.SHADE_RAMP)
+
+
+class Editor(QObject):
+    changed = Signal()           # cell content
+    structureChanged = Signal()  # layers, frames, size
+    stateChanged = Signal()      # tool, brush, selection, current frame/layer
+    message = Signal(str)
+    textBoxRequested = Signal(int, int, int, int)
+    emittersChanged = Signal()
+
+    def __init__(self, doc=None):
+        super().__init__()
+        self.doc = doc or Document()
+        self.undo = QUndoStack(self)
+        self.frame = 0
+        self.layer = 0
+        self.tool = None
+        self.ch, self.fg, self.bg = '#', None, None
+        self.mask = {'ch': True, 'fg': True, 'bg': True}
+        self.sym_x = self.sym_y = False
+        self.opts = dict(DEFAULT_OPTS)
+        self.selection = None   # (x, y, w, h)
+        self.floating = None    # dict(x, y, w, h, cells, label)
+        self.clipboard = None   # (w, h, cells)
+        # shortcut: emitters live in the editor, not the .astudio file; add them to the format if users want them saved
+        self.emitters = []
+        self.emitter_index = -1
+        self.recent = []
+        self._snap = None
+        self._snap_grid = None
+        self.finishers = []     # callables that close pending tool sessions (text caret)
+
+    # ---- access ----
+    def grid(self):
+        return self.doc.frames[self.frame].grids[self.layer]
+
+    def locked(self):
+        return self.doc.layers[self.layer].locked
+
+    def composite(self, fi=None):
+        fi = self.frame if fi is None else fi
+        return composite(self.doc.layers, self.doc.frames[fi])
+
+    # ---- brush ----
+    def set_char(self, ch):
+        if not ch:
+            return
+        self.ch = ch[0]
+        if self.ch in self.recent:
+            self.recent.remove(self.ch)
+        self.recent.insert(0, self.ch)
+        del self.recent[40:]
+        self.stateChanged.emit()
+
+    def set_colors(self, fg=..., bg=...):
+        if fg is not ...:
+            self.fg = fg
+        if bg is not ...:
+            self.bg = bg
+        self.stateChanged.emit()
+
+    def brush(self):
+        return (self.ch, self.fg, self.bg)
+
+    # ---- cell strokes ----
+    def begin(self):
+        if self._snap is None:
+            self._snap_grid = self.grid()
+            self._snap = list(self._snap_grid.cells)
+
+    def put(self, x, y, cell=None, raw=False):
+        """Paint one cell on the current layer through the apply mask and symmetry. raw skips both."""
+        if self.locked():
+            return
+        self.begin()
+        g = self._snap_grid
+        cell = cell or self.brush()
+        pts = [(x, y, cell)]
+        if not raw:
+            if self.sym_x:
+                pts.append((g.w - 1 - x, y, (draw.mirror_char(cell[0]), cell[1], cell[2])))
+            if self.sym_y:
+                pts += [(px, g.h - 1 - py, (draw.mirror_char(c[0], False), c[1], c[2])) for px, py, c in list(pts)]
+        for px, py, c in pts:
+            if 0 <= px < g.w and 0 <= py < g.h:
+                i = py * g.w + px
+                if not raw:
+                    old = g.cells[i]
+                    c = (c[0] if self.mask['ch'] else old[0], c[1] if self.mask['fg'] else old[1],
+                         c[2] if self.mask['bg'] else old[2])
+                g.cells[i] = c
+
+    def end(self, text):
+        if self._snap is None:
+            return
+        d = diff(self._snap, self._snap_grid.cells)
+        grid = self._snap_grid
+        self._snap = self._snap_grid = None
+        if d:
+            self.undo.push(CellsCommand(self, grid, d, text))
+        self.changed.emit()
+
+    def cancel(self):
+        if self._snap is not None:
+            self._snap_grid.cells[:] = self._snap
+            self._snap = self._snap_grid = None
+            self.changed.emit()
+
+    def pick(self, x, y):
+        g = self.composite()
+        if g.inb(x, y):
+            ch, fg, bg = g.get(x, y)
+            self.ch, self.fg, self.bg = ch, fg, bg
+            self.stateChanged.emit()
+
+    # ---- structure (DocCommand) ----
+    def flush(self):
+        for f in self.finishers:
+            f()
+        if self.floating:
+            self.commit_floating()
+
+    def snapshot(self):
+        d = self.doc
+        return (d.w, d.h, [copy.copy(l) for l in d.layers], [(f.duration_ms, list(f.grids)) for f in d.frames])
+
+    def _restore(self, s):
+        w, h, layers, frames = s
+        self.doc.w, self.doc.h = w, h
+        self.doc.layers = [copy.copy(l) for l in layers]
+        self.doc.frames = [Frame(dur, list(gs)) for dur, gs in frames]
+        self._clamp()
+        self.structureChanged.emit()
+        self.changed.emit()
+
+    def _clamp(self):
+        self.frame = max(0, min(self.frame, len(self.doc.frames) - 1))
+        self.layer = max(0, min(self.layer, len(self.doc.layers) - 1))
+        if self.selection:
+            x, y, w, h = self.selection
+            if x >= self.doc.w or y >= self.doc.h:
+                self.selection = None
+
+    def doc_op(self, text, fn):
+        self.flush()
+        before = self.snapshot()
+        fn(self.doc)
+        self._clamp()
+        self.undo.push(DocCommand(self, before, self.snapshot(), text))
+        self.structureChanged.emit()
+        self.changed.emit()
+        self.stateChanged.emit()
+
+    def set_document(self, doc):
+        self._snap = self._snap_grid = None
+        self.floating = self.selection = None
+        self.doc = doc
+        self.frame = self.layer = 0
+        self.undo.clear()
+        self.structureChanged.emit()
+        self.changed.emit()
+        self.stateChanged.emit()
+
+    def set_frame(self, i):
+        if 0 <= i < len(self.doc.frames) and i != self.frame:
+            self.flush()
+            self.frame = i
+            self.stateChanged.emit()
+            self.changed.emit()
+
+    def set_layer(self, i):
+        if 0 <= i < len(self.doc.layers) and i != self.layer:
+            self.flush()
+            self.layer = i
+            self.stateChanged.emit()
+
+    # layers
+    def add_layer(self, name=None):
+        name = name or f'Layer {len(self.doc.layers) + 1}'
+
+        def fn(d):
+            self.layer = d.add_layer(name, self.layer + 1)
+        self.doc_op('Add Layer', fn)
+
+    def duplicate_layer(self):
+        i = self.layer
+
+        def fn(d):
+            d.layers.insert(i + 1, Layer(d.layers[i].name + ' copy', d.layers[i].visible))
+            for f in d.frames:
+                f.grids.insert(i + 1, f.grids[i].copy())
+            self.layer = i + 1
+        self.doc_op('Duplicate Layer', fn)
+
+    def delete_layer(self):
+        if len(self.doc.layers) < 2:
+            self.message.emit('Cannot delete the only layer')
+            return
+        i = self.layer
+
+        def fn(d):
+            del d.layers[i]
+            for f in d.frames:
+                del f.grids[i]
+        self.doc_op('Delete Layer', fn)
+
+    def merge_down(self):
+        i = self.layer
+        if i == 0:
+            return
+
+        def fn(d):
+            pair = [Layer('a'), Layer('b')]
+            for f in d.frames:
+                f.grids[i - 1] = composite(pair, Frame(0, [f.grids[i - 1], f.grids[i]]))
+                del f.grids[i]
+            del d.layers[i]
+            self.layer = i - 1
+        self.doc_op('Merge Down', fn)
+
+    def move_layer(self, delta):
+        i, j = self.layer, self.layer + delta
+        if not 0 <= j < len(self.doc.layers):
+            return
+
+        def fn(d):
+            d.layers[i], d.layers[j] = d.layers[j], d.layers[i]
+            for f in d.frames:
+                f.grids[i], f.grids[j] = f.grids[j], f.grids[i]
+            self.layer = j
+        self.doc_op('Move Layer', fn)
+
+    def set_layer_attr(self, i, **kw):
+        def fn(d):
+            for k, v in kw.items():
+                setattr(d.layers[i], k, v)
+        self.doc_op('Layer ' + ', '.join(kw), fn)
+
+    # frames
+    def add_frame(self, duplicate=False):
+        i = self.frame
+
+        def fn(d):
+            src = d.frames[i]
+            grids = [g.copy() for g in src.grids] if duplicate else [Grid(d.w, d.h) for _ in d.layers]
+            d.frames.insert(i + 1, Frame(src.duration_ms, grids))
+            self.frame = i + 1
+        self.doc_op('Duplicate Frame' if duplicate else 'Add Frame', fn)
+
+    def delete_frame(self):
+        if len(self.doc.frames) < 2:
+            self.message.emit('Cannot delete the only frame')
+            return
+        i = self.frame
+        self.doc_op('Delete Frame', lambda d: d.frames.pop(i))
+
+    def move_frame(self, delta):
+        i, j = self.frame, self.frame + delta
+        if not 0 <= j < len(self.doc.frames):
+            return
+
+        def fn(d):
+            d.frames[i], d.frames[j] = d.frames[j], d.frames[i]
+            self.frame = j
+        self.doc_op('Move Frame', fn)
+
+    def set_duration(self, ms, all_frames=False):
+        targets = range(len(self.doc.frames)) if all_frames else [self.frame]
+        if all(self.doc.frames[i].duration_ms == ms for i in targets):
+            return
+
+        def fn(d):
+            for i in targets:
+                d.frames[i].duration_ms = ms
+        self.doc_op('Frame Duration', fn)
+
+    def bake_particles(self, n, seed=0, fps=12, new_layer=True):
+        """Bake n frames of the emitters from the current frame on, extending the animation by duplicating
+        its last frame so the background persists."""
+        if not self.emitters:
+            self.message.emit('No emitters to bake')
+            return
+        if not new_layer and self.locked():
+            self.message.emit('Layer is locked')
+            return
+        baked = particles.bake(self.emitters, n, self.doc.w, self.doc.h, seed, fps)
+        start = self.frame
+
+        def fn(d):
+            while len(d.frames) < start + n:
+                last = d.frames[-1]
+                d.frames.append(Frame(last.duration_ms, [g.copy() for g in last.grids]))
+            if new_layer:
+                li = d.add_layer('Particles')
+            else:
+                li = self.layer
+            for k, cells in enumerate(baked):
+                f = d.frames[start + k]
+                g = f.grids[li] = f.grids[li].copy()  # new grid: DocCommand snapshots hold the old one
+                for (x, y), c in cells.items():
+                    g.set(x, y, c)
+                f.duration_ms = max(10, round(1000 / fps))
+            self.layer = li
+        self.doc_op(f'Bake Particles ({n} frames)', fn)
+
+    def resize(self, w, h, ox=0, oy=0):
+        self.doc_op('Resize Canvas', lambda d: d.resize(w, h, ox, oy))
+        self.selection = None
+
+    # ---- selection & floating ----
+    def sel_rect(self):
+        return self.selection or (0, 0, self.doc.w, self.doc.h)
+
+    def set_selection(self, r):
+        self.selection = r
+        self.stateChanged.emit()
+
+    def float_cells(self, w, h, cells, x, y, label='Paste'):
+        self.flush()
+        self.begin()
+        self.floating = dict(x=x, y=y, w=w, h=h, cells=list(cells), label=label)
+        self.selection = None
+        self.stateChanged.emit()
+
+    def lift_selection(self):
+        if not self.selection or self.floating:
+            return
+        if self.locked():
+            self.message.emit('Layer is locked')
+            return
+        x, y, w, h = self.selection
+        g = self.grid()
+        cells = g.crop(x, y, w, h).cells
+        self.begin()
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                g.set(xx, yy, EMPTY)
+        self.floating = dict(x=x, y=y, w=w, h=h, cells=cells, label='Move')
+        self.selection = None
+        self.stateChanged.emit()
+
+    def commit_floating(self):
+        f = self.floating
+        if not f:
+            return
+        self.floating = None
+        if not self.locked():
+            for i, c in enumerate(f['cells']):
+                if is_opaque(c):
+                    self.put(f['x'] + i % f['w'], f['y'] + i // f['w'], c, raw=True)
+        self.selection = (f['x'], f['y'], f['w'], f['h'])
+        self.end(f['label'])
+        self.stateChanged.emit()
+
+    def cancel_floating(self):
+        if self.floating:
+            self.floating = None
+            self.cancel()
+            self.stateChanged.emit()
+
+    def selected_cells(self):
+        if self.floating:
+            f = self.floating
+            return f['w'], f['h'], list(f['cells'])
+        x, y, w, h = self.sel_rect()
+        return w, h, self.grid().crop(x, y, w, h).cells
+
+    def copy(self):
+        w, h, cells = self.selected_cells()
+        self.clipboard = (w, h, cells)
+        return '\n'.join(''.join(c[0] for c in cells[r * w:(r + 1) * w]).rstrip() for r in range(h))
+
+    def delete(self):
+        if self.floating:
+            self.floating = None
+            self.end('Delete')
+        elif self.selection and not self.locked():
+            x, y, w, h = self.selection
+            for yy in range(y, y + h):
+                for xx in range(x, x + w):
+                    self.put(xx, yy, EMPTY, raw=True)
+            self.end('Delete')
+        self.stateChanged.emit()
+
+    def paste(self, text=None):
+        if text is not None:
+            lines = text.expandtabs(8).split('\n')[:1000]
+            w = max(1, min(1000, max(len(l) for l in lines)))
+            cells = [EMPTY] * (w * len(lines))
+            for y, l in enumerate(lines):
+                for x, ch in enumerate(l[:w]):
+                    cells[y * w + x] = (ch if ch.isprintable() else ' ', None, None)
+            data = (w, len(lines), cells)
+        else:
+            data = self.clipboard
+        if data:
+            x, y = (self.selection or (0, 0))[:2]
+            self.float_cells(*data, x, y, 'Paste')
+
+    def flip(self, horizontal):
+        if self.floating:
+            f = self.floating
+            f['cells'] = draw.flip_cells(f['cells'], f['w'], f['h'], horizontal)
+            self.stateChanged.emit()
+            return
+        if self.locked():
+            return
+        x, y, w, h = self.sel_rect()
+        cells = draw.flip_cells(self.grid().crop(x, y, w, h).cells, w, h, horizontal)
+        for i, c in enumerate(cells):
+            self.put(x + i % w, y + i // w, c, raw=True)
+        self.end('Flip ' + ('Horizontal' if horizontal else 'Vertical'))
+
+    def fill_selection(self):
+        x, y, w, h = self.sel_rect()
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                self.put(xx, yy)
+        self.end('Fill Selection')
+
+    def crop_to_selection(self):
+        if not self.selection:
+            self.message.emit('No selection')
+            return
+        x, y, w, h = self.selection
+        self.resize(w, h, -x, -y)
+
+    def clear_layer(self):
+        if self.locked():
+            return
+        g = self.grid()
+        for i in range(len(g.cells)):
+            self.put(i % g.w, i // g.w, EMPTY, raw=True)
+        self.end('Clear Layer')

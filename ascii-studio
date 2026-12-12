@@ -1,0 +1,5 @@
+#!/bin/sh
+DIR="$(dirname "$(readlink -f "$0")")"
+# i3 has no xdg-desktop-portal; hide Qt's harmless "failed to register with host portal" notice
+export QT_LOGGING_RULES="${QT_LOGGING_RULES:-qt.qpa.services=false}"
+PYTHONPATH="$DIR" exec "$DIR/.venv/bin/python" -m ascii_studio "$@"

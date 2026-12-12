@@ -1,0 +1,546 @@
+"""Main window: menus, docks, status bar, file handling, settings."""
+import os
+
+from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QKeySequence
+from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
+                               QStackedWidget, QToolBar, QUndoView)
+
+from . import fileio, theme
+from .canvas import CanvasWidget, export_gif, export_png, make_scroll
+from .dialogs import BannerDialog, ShortcutsDialog, SizeDialog, TextBoxDialog, TranscribeDialog
+from .editor import Editor
+from .model import Document, Frame
+from .panels import CharsPanel, ParticlesPanel, ColorsPanel, LayersPanel, TimelinePanel, ToolOptionsPanel, dock
+from .start import StartScreen
+from .tools import TOOLS
+
+APP = 'ASCII Studio'
+MAX_IMPORT = 16 * 1024 * 1024
+OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;ASCII Studio (*.astudio);;Text / ANSI (*.txt *.ans *.asc *.nfo *.diz);;All files (*)'
+TOOL_GLYPHS = {'select': '⬚', 'pencil': '✎', 'eraser': '⌫', 'line': '╱', 'rect': '▭', 'ellipse': '◯',
+               'connector': '↳', 'fill': '◍', 'text': 'T', 'textbox': '¶', 'picker': '⊙', 'spray': '⁘',
+               'shade': '▒', 'emitter': '✺'}
+
+
+class MainWindow(QMainWindow):
+    windows = []
+
+    def __init__(self, path=None):
+        super().__init__()
+        MainWindow.windows.append(self)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.settings = QSettings('ascii-studio', 'ascii-studio')
+        self.path = None
+        self.ed = ed = Editor()
+        ed.setParent(self)
+        self.canvas = CanvasWidget(ed)
+        self.canvas.family = self.settings.value('font', self.canvas.family)
+        self.canvas.update_metrics()
+        self.stack = QStackedWidget()
+        self.start = StartScreen(self)
+        self.stack.addWidget(self.start)
+        self.stack.addWidget(make_scroll(self.canvas))
+        self.setCentralWidget(self.stack)
+        self.editor_state = None  # dock/toolbar layout saved while the start screen hides them
+        self.tools = {cls.name: cls(ed) for cls in TOOLS}
+        ed.finishers.append(self.tools['text'].finish)
+        self.actions_ = []
+        self.glyphs = {}  # action -> glyph, so icons can be redrawn in a new theme's colors
+        self.build_actions()
+        self.build_docks()
+        self.build_menus()
+        self.build_toolbars()
+        self.build_status()
+        ed.undo.cleanChanged.connect(self.update_title)
+        ed.message.connect(lambda m: self.statusBar().showMessage(m, 4000))
+        ed.textBoxRequested.connect(self.text_box)
+        ed.stateChanged.connect(self.update_status)
+        ed.structureChanged.connect(self.update_status)
+        self.canvas.hovered.connect(lambda x, y: self.pos_label.setText(f'{x},{y}'))
+        self.canvas.zoomChanged.connect(lambda z: self.update_status())
+        self.set_tool('pencil')
+        saved = self.settings.value('theme', theme.DEFAULT)
+        self.set_theme({'light': 'Paper', 'dark': theme.DEFAULT}.get(saved, saved), save=False)  # pre-theme-picker values
+        geo = self.settings.value('geometry')
+        if geo is None or not self.restoreGeometry(geo):
+            self.resize(1400, 900)
+        state = self.settings.value('state')
+        if state is None or not self.restoreState(state):
+            self.resizeDocks([self.docks['chars'], self.docks['layers']], [250, 470], Qt.Vertical)
+        self.update_title()
+        if not (path and self.open_path(path)):
+            self.show_start(True)
+        self.canvas.setFocus()
+
+    # ---- actions ----
+    def act(self, text, slot, key=None, checkable=False, checked=False, glyph=None):
+        a = QAction(text, self)
+        if glyph:
+            self.glyphs[a] = glyph
+            a.setIcon(theme.glyph_icon(glyph))
+        if key:
+            a.setShortcut(QKeySequence(key))
+        if checkable:
+            a.setCheckable(True)
+            a.setChecked(checked)
+            a.toggled.connect(slot)
+        else:
+            a.triggered.connect(lambda _=False: slot())
+        self.addAction(a)
+        self.actions_.append(a)
+        return a
+
+    def build_actions(self):
+        ed = self.ed
+        self.tool_group = QActionGroup(self)
+        self.tool_actions = {}
+        for name, t in self.tools.items():
+            a = self.act(f'{t.label} ({t.key})', lambda n=name: self.set_tool(n), t.key, glyph=TOOL_GLYPHS[name])
+            a.setCheckable(True)
+            a.setToolTip(f'{t.label} — {t.key}')
+            self.tool_group.addAction(a)
+            self.tool_actions[name] = a
+        self.act('Swap Colors', lambda: ed.set_colors(fg=ed.bg, bg=ed.fg), 'X')
+        self.act('Default Colors', lambda: ed.set_colors(fg=None, bg=None), 'D')
+        self.act('Brush Smaller', lambda: self.brush_size(-1), '[')
+        self.act('Brush Bigger', lambda: self.brush_size(1), ']')
+
+    def brush_size(self, d):
+        self.ed.opts['size'] = max(1, min(30, self.ed.opts['size'] + d))
+        self.ed.stateChanged.emit()
+
+    def set_tool(self, name):
+        self.tools['text'].finish()
+        t = self.tools[name]
+        self.ed.tool = self.canvas.tool = t
+        self.tool_actions[name].setChecked(True)
+        self.ed.stateChanged.emit()
+
+    def build_docks(self):
+        ed = self.ed
+        self.docks = {}
+
+        def add(area, title, name, widget):
+            d = dock(title, name, widget)
+            self.addDockWidget(area, d)
+            self.docks[name] = d
+            return d
+
+        add(Qt.LeftDockWidgetArea, 'Tool Options', 'options', ToolOptionsPanel(ed))
+        add(Qt.LeftDockWidgetArea, 'Colors', 'colors', ColorsPanel(ed))
+        add(Qt.RightDockWidgetArea, 'Characters', 'chars', CharsPanel(ed, self.canvas.family))
+        layers = add(Qt.RightDockWidgetArea, 'Layers', 'layers', LayersPanel(ed))
+        self.timeline = TimelinePanel(ed, self.canvas)
+        add(Qt.BottomDockWidgetArea, 'Timeline', 'timeline', self.timeline)
+        hist = add(Qt.RightDockWidgetArea, 'History', 'history', QUndoView(ed.undo))
+        self.tabifyDockWidget(layers, hist)
+        layers.raise_()
+        self.add_particles_dock(layers)
+
+    def add_particles_dock(self, layers):
+        self.particles = ParticlesPanel(self.ed, self.canvas, lambda: self.set_tool('emitter'))
+        d = dock('Particles', 'particles', self.particles)
+        self.addDockWidget(Qt.RightDockWidgetArea, d)
+        self.docks['particles'] = d
+        self.tabifyDockWidget(layers, d)
+        layers.raise_()
+
+    def build_menus(self):
+        ed, mb, a = self.ed, self.menuBar(), self.act
+        m = mb.addMenu('&File')
+        m.addAction(a('&New…', self.new_doc, QKeySequence.New))
+        m.addAction(a('New &Window', lambda: MainWindow().show(), 'Ctrl+Shift+N'))
+        m.addAction(a('&Open…', self.open_dialog, QKeySequence.Open))
+        self.recent_menu = m.addMenu('Open &Recent')
+        self.recent_menu.aboutToShow.connect(self.fill_recent)
+        m.addAction(a('&Save', self.save, QKeySequence.Save))
+        m.addAction(a('Save &As…', self.save_as, 'Ctrl+Shift+S'))
+        self.export_menu = m.addMenu('&Export')
+        self.build_export_menu(self.export_menu)
+        m.addSeparator()
+        m.addAction(a('&Quit', self.close, QKeySequence.Quit))
+
+        m = mb.addMenu('&Edit')
+        self.undo_act = a('&Undo', lambda: (ed.flush(), ed.undo.undo()), QKeySequence.Undo)
+        self.redo_act = a('&Redo', lambda: (ed.flush(), ed.undo.redo()), 'Ctrl+Shift+Z')
+        self.redo_act.setShortcuts([QKeySequence('Ctrl+Shift+Z'), QKeySequence('Ctrl+Y')])
+        ed.undo.canUndoChanged.connect(self.undo_act.setEnabled)
+        ed.undo.canRedoChanged.connect(self.redo_act.setEnabled)
+        self.undo_act.setEnabled(False)
+        self.redo_act.setEnabled(False)
+        m.addActions([self.undo_act, self.redo_act])
+        m.addSeparator()
+        m.addAction(a('Cu&t', self.cut, QKeySequence.Cut))
+        m.addAction(a('&Copy', self.copy, QKeySequence.Copy))
+        m.addAction(a('&Paste', self.paste, QKeySequence.Paste))
+        m.addAction(a('&Delete', ed.delete, QKeySequence.Delete))
+        m.addSeparator()
+        m.addAction(a('Select &All', lambda: (ed.flush(), ed.set_selection((0, 0, ed.doc.w, ed.doc.h))), QKeySequence.SelectAll))
+        m.addAction(a('Dese&lect', lambda: (ed.flush(), ed.set_selection(None)), 'Ctrl+Shift+A'))
+        m.addAction(a('Flip &Horizontal', lambda: ed.flip(True), 'Ctrl+Shift+H'))
+        m.addAction(a('Flip &Vertical', lambda: ed.flip(False), 'Ctrl+Shift+J'))
+        m.addAction(a('&Fill Selection', ed.fill_selection, 'Ctrl+Shift+F'))
+        m.addSeparator()
+        m.addAction(a('Symmetry &X', lambda v: self.set_sym('sym_x', v), 'Ctrl+Shift+X', True))
+        m.addAction(a('Symmetry &Y', lambda v: self.set_sym('sym_y', v), 'Ctrl+Shift+Y', True))
+
+        m = mb.addMenu('&View')
+        m.addAction(a('Zoom &In', lambda: self.canvas.set_zoom(self.canvas.zoom * 1.25), QKeySequence.ZoomIn))
+        m.addAction(a('Zoom &Out', lambda: self.canvas.set_zoom(self.canvas.zoom * 0.8), QKeySequence.ZoomOut))
+        m.addAction(a('&Actual Size', lambda: self.canvas.set_zoom(1.0), 'Ctrl+0'))
+        m.addAction(a('&Grid', lambda v: (setattr(self.canvas, 'show_grid', v), self.canvas.update()), 'Ctrl+G', True))
+        m.addAction(a('Onion &Skin', self.timeline.onion.setChecked, 'Ctrl+Shift+O', True))
+        m.addAction(a('Canvas &Font…', self.choose_font))
+        tm = m.addMenu('&Theme')
+        self.theme_group = QActionGroup(self)
+        self.dark_act = a('Dark', lambda v: v and self.set_theme(True), checkable=True)
+        self.light_act = a('Light', lambda v: v and self.set_theme(False), checkable=True)
+        for x in (self.dark_act, self.light_act):
+            self.theme_group.addAction(x)
+            tm.addAction(x)
+        pm = m.addMenu('&Panels')
+        for d in self.docks.values():
+            pm.addAction(d.toggleViewAction())
+        self.panels_menu = pm
+
+        m = mb.addMenu('&Canvas')
+        m.addAction(a('&Resize…', self.resize_dialog, 'Ctrl+Alt+R'))
+        m.addAction(a('&Crop to Selection', ed.crop_to_selection, 'Ctrl+Alt+C'))
+        m.addAction(a('C&lear Layer', ed.clear_layer, 'Ctrl+Backspace'))
+
+        m = mb.addMenu('&Layer')
+        m.addAction(a('&Add Layer', ed.add_layer, 'Ctrl+Shift+L'))
+        m.addAction(a('&Duplicate Layer', ed.duplicate_layer))
+        m.addAction(a('De&lete Layer', ed.delete_layer))
+        m.addAction(a('&Merge Down', ed.merge_down, 'Ctrl+E'))
+        m.addAction(a('Move &Up', lambda: ed.move_layer(1)))
+        m.addAction(a('Move Do&wn', lambda: ed.move_layer(-1)))
+        m.addAction(a('&Rename…', self.docks['layers'].widget().rename))
+
+        m = mb.addMenu('&Animation')
+        m.addAction(a('&Add Frame', ed.add_frame, 'Ctrl+Shift+M'))
+        m.addAction(a('&Duplicate Frame', lambda: ed.add_frame(True), 'Ctrl+D'))
+        m.addAction(a('De&lete Frame', ed.delete_frame))
+        m.addAction(a('Move Frame &Left', lambda: ed.move_frame(-1)))
+        m.addAction(a('Move Frame &Right', lambda: ed.move_frame(1)))
+        m.addAction(a('&Previous Frame', lambda: ed.set_frame(ed.frame - 1), ','))
+        m.addAction(a('&Next Frame', lambda: ed.set_frame(ed.frame + 1), '.'))
+        m.addAction(a('&Play / Pause', self.timeline.toggle_play, 'P'))
+
+        self.transcribe_menu = m = mb.addMenu('&Transcribe')
+        m.addAction(a('&Text Box…', lambda: self.text_box(*(ed.selection or (0, 0, 30, 0)))))
+        self.build_transcribe_menu(m)
+
+        self.particles_menu = mb.addMenu('Pa&rticles')
+        self.build_particles_menu(self.particles_menu)
+
+        m = mb.addMenu('&Help')
+        m.addAction(a('&Keyboard Shortcuts', lambda: ShortcutsDialog(self, self.actions_).exec(), 'F1'))
+        m.addAction(a('&About', lambda: QMessageBox.about(
+            self, APP, f'<b>{APP}</b><br>ASCII / ANSI art, diagrams, banners, particles and animation.')))
+
+    def build_export_menu(self, m):
+        a = self.act
+        m.addAction(a('Plain &Text…', lambda: self.export('txt')))
+        m.addAction(a('&ANSI…', lambda: self.export('ans')))
+        m.addAction(a('&HTML…', lambda: self.export('html')))
+        m.addAction(a('&PNG Image…', lambda: self.export('png'), 'Ctrl+Shift+E'))
+        m.addSeparator()
+        m.addAction(a('Animated &GIF…', lambda: self.export('gif')))
+        m.addAction(a('HTML &Player…', lambda: self.export('player.html')))
+        m.addAction(a('Terminal Pla&yer (.py)…', lambda: self.export('py')))
+        m.addAction(a('&Frames as TXT…', lambda: self.export('frames')))
+
+    def ask(self, title, label, items):
+        item, ok = QInputDialog.getItem(self, title, label, items, 0, False)
+        return item if ok else None
+
+    def export(self, kind, path=None, **opt):
+        """Export the document. path/opt are given by tests; otherwise the user is asked."""
+        ed = self.ed
+        ed.flush()
+        base = os.path.splitext(self.path)[0] if self.path else os.path.join(self.last_dir(), 'untitled')
+        ink, paper = self.canvas.ink.name(), self.canvas.paper.name()
+        if kind == 'ans' and 'mode' not in opt:
+            m = self.ask('ANSI Export', 'Colors:', ['truecolor', '256', '16'])
+            if not m:
+                return
+            opt['mode'] = m
+        if kind == 'py' and 'mode' not in opt:
+            m = self.ask('Terminal Player', 'Colors:', ['truecolor', '256', '16'])
+            if not m:
+                return
+            opt['mode'] = m
+        if kind in ('png', 'gif') and 'px' not in opt:
+            px, ok = QInputDialog.getInt(self, 'Image Export', 'Font size (px):', 16, 4, 128)
+            if not ok:
+                return
+            opt['px'] = px
+            if kind == 'png':
+                bg = self.ask('PNG Export', 'Background:', ['Opaque', 'Transparent'])
+                if not bg:
+                    return
+                opt['transparent'] = bg == 'Transparent'
+        if path is None:
+            if kind == 'frames':
+                path = QFileDialog.getExistingDirectory(self, 'Export Frames To', self.last_dir())
+            else:
+                ext = {'player.html': 'html'}.get(kind, kind)
+                path, _ = QFileDialog.getSaveFileName(self, 'Export', f'{base}.{"player." if kind == "player.html" else ""}{ext}',
+                                                      f'*.{ext}')
+            if not path:
+                return
+        frame = ed.composite()
+        try:
+            if kind == 'frames':
+                n = len(fileio.export_frames_txt(ed.doc, path, os.path.basename(base)))
+                self.statusBar().showMessage(f'Wrote {n} frames to {path}', 4000)
+                return path
+            if kind == 'png':
+                export_png(frame, path, self.canvas.family, opt['px'], self.canvas.ink,
+                           None if opt.get('transparent') else self.canvas.paper)
+            elif kind == 'gif':
+                export_gif(ed.doc, path, self.canvas.family, opt['px'], self.canvas.ink, self.canvas.paper)
+            else:
+                text = {'txt': lambda: fileio.export_txt(frame),
+                        'ans': lambda: fileio.export_ansi(frame, opt['mode']),
+                        'html': lambda: fileio.export_html(frame, ink, paper),
+                        'player.html': lambda: fileio.export_html_player(ed.doc, ink, paper),
+                        'py': lambda: fileio.export_player_py(ed.doc, opt['mode'])}[kind]()
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(text)
+                if kind == 'py':
+                    os.chmod(path, 0o755)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP, f'Export failed:\n{e}')
+            return None
+        self.statusBar().showMessage(f'Exported {path}', 4000)
+        return path
+
+    def build_transcribe_menu(self, m):
+        m.addAction(self.act('&Image / GIF → ASCII…', self.transcribe, 'Ctrl+I'))
+        m.addAction(self.act('&Banner Text…', self.banner, 'Ctrl+B'))
+
+    def transcribe(self):
+        dlg = TranscribeDialog(self, self.last_dir())
+        if not dlg.exec():
+            return
+        try:
+            frames = dlg.frames()
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, APP, f'Transcribe failed:\n{e}')
+            return
+        if dlg.result_kind == 'layer':
+            g = frames[0][1]
+            self.ed.float_cells(g.w, g.h, g.cells, *(self.ed.selection or (0, 0))[:2], 'Paste Image')
+            self.set_tool('select')
+            return
+        if not self.maybe_save():
+            return
+        g0 = frames[0][1]
+        doc = Document(g0.w, g0.h)
+        doc.frames = [Frame(d, [g]) for d, g in frames]
+        self.ed.set_document(doc)
+        self.path = None
+        self.update_title()
+
+    def banner(self):
+        dlg = BannerDialog(self, self.ed, self.last_dir())
+        if dlg.exec():
+            g = dlg.grid()
+            self.ed.float_cells(g.w, g.h, g.cells, *(self.ed.selection or (0, 0))[:2], 'Banner')
+            self.set_tool('select')
+
+    def build_particles_menu(self, m):
+        def show():
+            self.docks['particles'].show()
+            self.docks['particles'].raise_()
+        m.addAction(self.act('&Particles Panel', show))
+        m.addAction(self.act('&Add Emitter', lambda: (show(), self.particles.add())))
+        m.addAction(self.act('Place &Emitter', lambda: self.set_tool('emitter')))
+        m.addAction(self.act('&Preview Play / Stop', self.particles.toggle_preview, 'Ctrl+Shift+P'))
+        m.addAction(self.act('&Bake', self.particles.bake))
+
+    def set_sym(self, attr, v):
+        setattr(self.ed, attr, v)
+        self.ed.stateChanged.emit()
+
+    def build_status(self):
+        sb = self.statusBar()
+        self.pos_label, self.info_label = QLabel(), QLabel()
+        sb.addPermanentWidget(self.pos_label)
+        sb.addPermanentWidget(self.info_label)
+
+    def update_status(self):
+        ed = self.ed
+        self.info_label.setText(
+            f'  {ed.doc.w}×{ed.doc.h}  |  {ed.tool.label if ed.tool else ""}  |  {round(self.canvas.zoom * 100)}%  |  '
+            f'frame {ed.frame + 1}/{len(ed.doc.frames)}  |  layer: {ed.doc.layers[ed.layer].name}  ')
+
+    def update_title(self):
+        name = os.path.basename(self.path) if self.path else 'Untitled'
+        self.setWindowTitle(f'{name}{"" if self.ed.undo.isClean() else " *"} — {APP}')
+
+    # ---- theme / font ----
+    def set_theme(self, dark, save=True):
+        apply_theme(dark)
+        for w in MainWindow.windows:
+            c = w.canvas
+            c.ink, c.paper = (QColor('#d0d0d0'), QColor('#1b1d21')) if dark else (QColor('#202020'), QColor('#ffffff'))
+            c.update()
+            act = w.dark_act if dark else w.light_act
+            act.blockSignals(True)  # avoid re-entering set_theme through the action's toggled signal
+            act.setChecked(True)
+            act.blockSignals(False)
+            w.timeline.rebuild()
+        if save:
+            self.settings.setValue('theme', 'dark' if dark else 'light')
+
+    def choose_font(self):
+        ok, font = QFontDialog.getFont(QFont(self.canvas.family, 12), self, 'Canvas Font', QFontDialog.MonospacedFonts)
+        if ok:
+            self.canvas.family = font.family()
+            self.canvas.update_metrics()
+            self.settings.setValue('font', font.family())
+
+    # ---- file handling ----
+    def maybe_save(self):
+        """True if it is OK to discard the current document."""
+        self.ed.flush()
+        if self.ed.undo.isClean():
+            return True
+        r = QMessageBox.question(self, APP, 'The document has unsaved changes. Save them?',
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if r == QMessageBox.Save:
+            return self.save()
+        return r == QMessageBox.Discard
+
+    def new_doc(self):
+        if not self.maybe_save():
+            return
+        dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h)
+        if dlg.exec():
+            w, h, _, _ = dlg.values()
+            self.ed.set_document(Document(w, h))
+            self.path = None
+            self.update_title()
+
+    def open_dialog(self):
+        if not self.maybe_save():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, 'Open', self.last_dir(), OPEN_FILTER)
+        if path:
+            self.open_path(path)
+
+    def last_dir(self):
+        return self.settings.value('lastDir', os.path.expanduser('~'))
+
+    def open_path(self, path):
+        try:
+            doc = self.load_any(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP, f'Could not open {os.path.basename(path)}:\n{e}')
+            return False
+        self.ed.set_document(doc)
+        self.path = path if path.endswith('.astudio') else None
+        self.add_recent(path)
+        self.update_title()
+        return True
+
+    @staticmethod
+    def load_any(path):
+        if path.endswith('.astudio'):
+            return fileio.load_astudio(path)
+        with open(path, 'rb') as f:
+            data = f.read(MAX_IMPORT + 1)
+        if len(data) > MAX_IMPORT:
+            raise ValueError('file too large')
+        g = fileio.import_ansi(data) if b'\x1b[' in data else fileio.import_txt(data)
+        doc = Document(g.w, g.h)
+        doc.frames[0].grids[0] = g
+        return doc
+
+    def save(self):
+        if not self.path:
+            return self.save_as()
+        self.ed.flush()
+        try:
+            fileio.save_astudio(self.ed.doc, self.path)
+        except OSError as e:
+            QMessageBox.warning(self, APP, f'Could not save:\n{e}')
+            return False
+        self.ed.undo.setClean()
+        self.add_recent(self.path)
+        self.statusBar().showMessage(f'Saved {self.path}', 3000)
+        return True
+
+    def save_as(self):
+        path, _ = QFileDialog.getSaveFileName(self, 'Save As', self.path or self.last_dir(), 'ASCII Studio (*.astudio)')
+        if not path:
+            return False
+        if not path.endswith('.astudio'):
+            path += '.astudio'
+        self.path = path
+        ok = self.save()
+        self.update_title()
+        return ok
+
+    def add_recent(self, path):
+        path = os.path.abspath(path)
+        self.settings.setValue('lastDir', os.path.dirname(path))
+        rec = [p for p in self.recent() if p != path]
+        self.settings.setValue('recent', [path] + rec[:9])
+
+    def recent(self):
+        rec = self.settings.value('recent') or []
+        return [rec] if isinstance(rec, str) else list(rec)  # QSettings returns a bare str for 1-item lists
+
+    def fill_recent(self):
+        self.recent_menu.clear()
+        rec = self.recent()
+        for p in rec:
+            self.recent_menu.addAction(p, lambda p=p: self.maybe_save() and self.open_path(p))
+        if not rec:
+            self.recent_menu.addAction('(none)').setEnabled(False)
+
+    def closeEvent(self, ev):
+        if not self.maybe_save():
+            ev.ignore()
+            return
+        self.timeline.timer.stop()
+        self.settings.setValue('geometry', self.saveGeometry())
+        self.settings.setValue('state', self.saveState())
+        if self in MainWindow.windows:
+            MainWindow.windows.remove(self)
+        self.ed.undo.cleanChanged.disconnect(self.update_title)  # the stack may emit while being destroyed
+        ev.accept()
+
+    # ---- edit helpers ----
+    def copy(self):
+        self.copied_text = self.ed.copy()
+        QGuiApplication.clipboard().setText(self.copied_text)
+
+    def cut(self):
+        self.copy()
+        self.ed.delete()
+
+    def paste(self):
+        # Our own copy keeps its colors; anything else on the system clipboard pastes as plain text.
+        t = QGuiApplication.clipboard().text()
+        if t and t != getattr(self, 'copied_text', None):
+            self.ed.paste(t)
+        else:
+            self.ed.paste()
+
+    def resize_dialog(self):
+        dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h, resize=True)
+        if dlg.exec():
+            self.ed.resize(*dlg.values())
+
+    def text_box(self, x, y, w, h):
+        dlg = TextBoxDialog(self, self.ed, max(w, 10), h if h > 2 else 0)
+        if dlg.exec():
+            g = dlg.grid()
+            self.ed.float_cells(g.w, g.h, g.cells, x, y, 'Text Box')
+            self.set_tool('select')
