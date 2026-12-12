@@ -1,4 +1,4 @@
-# ASCII Studio
+# AsciiWeaver
 
 A desktop studio for ASCII and ANSI art: draw, convert images and GIFs into text, animate, generate particle effects, and build **interactive ASCII animations** that you can export as HTML/JS, Python or C#.
 
@@ -26,7 +26,7 @@ Tested with Python 3.14 on Linux (X11). PySide6 also runs on macOS and Windows, 
 
 ```sh
 git clone <this repo>
-cd ascii-studio
+cd asciiweaver
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ./ascii-studio            # or: PYTHONPATH=. .venv/bin/python -m ascii_studio

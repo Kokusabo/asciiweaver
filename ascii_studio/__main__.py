@@ -7,7 +7,7 @@ from .window import MainWindow
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName('ASCII Studio')
+    app.setApplicationName('AsciiWeaver')
     app.setOrganizationName('ascii-studio')
     app.setDesktopFileName('ascii-studio')
     w = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)

@@ -18,7 +18,7 @@ from .panels import CharsPanel, NavigatorPanel, ParticlesPanel, RulesPanel, Stam
 from .start import StartScreen
 from .tools import TOOLS
 
-APP = 'ASCII Studio'
+APP = 'AsciiWeaver'
 PREFS = dict(default_w=80, default_h=25, font=DEFAULT_FONT, autosave=5, grid=1, show_start=True)
 AUTOSAVE_NAME = re.compile(r'[0-9a-f]{32}\.astudio')  # leftover files are untrusted input: never build a path from anything else
 
@@ -27,7 +27,7 @@ def autosave_dir():
     state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
     return os.path.join(state, 'ascii-studio', 'autosave')
 MAX_IMPORT = 16 * 1024 * 1024
-OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;ASCII Studio (*.astudio);;Text / ANSI (*.txt *.ans *.asc *.nfo *.diz);;All files (*)'
+OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;AsciiWeaver (*.astudio);;Text / ANSI (*.txt *.ans *.asc *.nfo *.diz);;All files (*)'
 TOOL_GLYPHS = {'select': '⬚', 'pencil': '✎', 'eraser': '⌫', 'line': '╱', 'rect': '▭', 'ellipse': '◯',
                'connector': '↳', 'fill': '◍', 'text': 'T', 'textbox': '¶', 'picker': '⊙', 'spray': '⁘',
                'shade': '▒', 'emitter': '✺', 'wand': '✦', 'pixel': '▀'}
@@ -828,7 +828,7 @@ class MainWindow(QMainWindow):
         return True
 
     def save_as(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Save As', self.path or self.last_dir(), 'ASCII Studio (*.astudio)')
+        path, _ = QFileDialog.getSaveFileName(self, 'Save As', self.path or self.last_dir(), 'AsciiWeaver (*.astudio)')
         if not path:
             return False
         if not path.endswith('.astudio'):

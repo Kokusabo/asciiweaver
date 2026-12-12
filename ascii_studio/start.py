@@ -26,7 +26,7 @@ class Logo(QWidget):
         self.setMinimumHeight(220)
         self.font_ = make_font(DEFAULT_FONT, 14)
         self.cw, self.chh = cell_size(self.font_)
-        self.art = convert.render_banner('ASCII STUDIO', 'shadow')
+        self.art = convert.render_banner('ASCIIWEAVER', 'shadow')
         self.system = None
         self.timer = QTimer(self, interval=80, timeout=self.tick)
 
