@@ -41,12 +41,14 @@ class MainWindow(QMainWindow):
         self.start = StartScreen(self)
         self.stack.addWidget(self.start)
         self.stack.addWidget(make_scroll(self.canvas))
+        self.stack.setCurrentIndex(1)  # the editor is 'current' until show_start(True) switches
         self.setCentralWidget(self.stack)
         self.editor_state = None  # dock/toolbar layout saved while the start screen hides them
         self.tools = {cls.name: cls(ed) for cls in TOOLS}
         ed.finishers.append(self.tools['text'].finish)
         self.actions_ = []
         self.glyphs = {}  # action -> glyph, so icons can be redrawn in a new theme's colors
+        self.by_name = {}  # menu text (no &) -> action, for the toolbars
         self.build_actions()
         self.build_docks()
         self.build_menus()
@@ -73,6 +75,77 @@ class MainWindow(QMainWindow):
             self.show_start(True)
         self.canvas.setFocus()
 
+    # ---- toolbars / start screen ----
+    def build_toolbars(self):
+        def bar(name, area, style):
+            tb = QToolBar(name.title(), self)
+            tb.setObjectName(name)
+            tb.setToolButtonStyle(style)
+            tb.setIconSize(QSize(22, 22))
+            self.addToolBar(area, tb)
+            return tb
+
+        tools = bar('tools', Qt.LeftToolBarArea, Qt.ToolButtonIconOnly)
+        tools.setMovable(False)
+        tools.addActions(list(self.tool_actions.values()))
+        main = bar('main', Qt.TopToolBarArea, Qt.ToolButtonTextBesideIcon)
+        short = {'Start Screen': 'Start', 'Image / GIF → ASCII…': 'Image→ASCII', 'Banner Text…': 'Banner',
+                 'Particles Panel': 'Particles', 'Play / Pause': 'Play', 'Zoom In': 'Zoom +', 'Zoom Out': 'Zoom −',
+                 'Onion Skin': 'Onion'}
+        for group in (['Start Screen', 'New…', 'Open…', 'Save'], ['Undo', 'Redo'], ['Zoom In', 'Zoom Out', 'Grid', 'Onion Skin'],
+                      ['Play / Pause'], ['Image / GIF → ASCII…', 'Banner Text…', 'Particles Panel']):
+            for n in group:
+                a = self.by_name[n]
+                a.setIconText(short.get(n, n.rstrip('…')))
+                main.addAction(a)
+            main.addSeparator()
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems(list(theme.THEMES))
+        self.theme_combo.setToolTip('Theme')
+        self.theme_combo.textActivated.connect(self.set_theme)
+        main.addWidget(self.theme_combo)
+        self.toolbars = [tools, main]
+
+    def show_start(self, on):
+        if on == (self.stack.currentWidget() is self.start):
+            return
+        if on:
+            self.ed.flush()
+            self.editor_state = self.saveState()
+            for w in (*self.docks.values(), *self.toolbars):
+                w.hide()
+            self.stack.setCurrentWidget(self.start)
+            self.start.refresh()
+            self.start.logo.start()
+        else:
+            self.start.logo.stop()
+            self.stack.setCurrentWidget(self.canvas.scroll)
+            if self.editor_state is not None:
+                self.restoreState(self.editor_state)
+            self.canvas.setFocus()
+
+    def from_start(self, fn, *a):
+        """Run a start-screen action; leave the start screen if it produced a document."""
+        if fn(*a):
+            self.show_start(False)
+
+    def start_new(self, w, h):
+        return self.maybe_save() and self.reset_doc(w, h)
+
+    def reset_doc(self, w, h):
+        self.ed.set_document(Document(w, h))
+        self.path = None
+        self.update_title()
+        return True
+
+    def open_recent(self, path):
+        return self.maybe_save() and self.open_path(path)
+
+    def float_in(self, w, h, cells, x, y, label):
+        self.ed.float_cells(w, h, cells, x, y, label)
+        self.set_tool('select')
+        self.canvas.setFocus()  # so Enter commits
+
     # ---- actions ----
     def act(self, text, slot, key=None, checkable=False, checked=False, glyph=None):
         a = QAction(text, self)
@@ -89,6 +162,7 @@ class MainWindow(QMainWindow):
             a.triggered.connect(lambda _=False: slot())
         self.addAction(a)
         self.actions_.append(a)
+        self.by_name[text.replace('&', '')] = a
         return a
 
     def build_actions(self):
@@ -149,21 +223,22 @@ class MainWindow(QMainWindow):
     def build_menus(self):
         ed, mb, a = self.ed, self.menuBar(), self.act
         m = mb.addMenu('&File')
-        m.addAction(a('&New…', self.new_doc, QKeySequence.New))
+        m.addAction(a('&New…', lambda: self.from_start(self.new_doc), QKeySequence.New, glyph='✚'))
         m.addAction(a('New &Window', lambda: MainWindow().show(), 'Ctrl+Shift+N'))
-        m.addAction(a('&Open…', self.open_dialog, QKeySequence.Open))
+        m.addAction(a('&Open…', lambda: self.from_start(self.open_dialog), QKeySequence.Open, glyph='⇪'))
         self.recent_menu = m.addMenu('Open &Recent')
         self.recent_menu.aboutToShow.connect(self.fill_recent)
-        m.addAction(a('&Save', self.save, QKeySequence.Save))
+        m.addAction(a('&Save', self.save, QKeySequence.Save, glyph='▣'))
         m.addAction(a('Save &As…', self.save_as, 'Ctrl+Shift+S'))
         self.export_menu = m.addMenu('&Export')
         self.build_export_menu(self.export_menu)
         m.addSeparator()
+        m.addAction(a('S&tart Screen', lambda: self.show_start(True), glyph='⌂'))
         m.addAction(a('&Quit', self.close, QKeySequence.Quit))
 
         m = mb.addMenu('&Edit')
-        self.undo_act = a('&Undo', lambda: (ed.flush(), ed.undo.undo()), QKeySequence.Undo)
-        self.redo_act = a('&Redo', lambda: (ed.flush(), ed.undo.redo()), 'Ctrl+Shift+Z')
+        self.undo_act = a('&Undo', lambda: (ed.flush(), ed.undo.undo()), QKeySequence.Undo, glyph='↶')
+        self.redo_act = a('&Redo', lambda: (ed.flush(), ed.undo.redo()), 'Ctrl+Shift+Z', glyph='↷')
         self.redo_act.setShortcuts([QKeySequence('Ctrl+Shift+Z'), QKeySequence('Ctrl+Y')])
         ed.undo.canUndoChanged.connect(self.undo_act.setEnabled)
         ed.undo.canRedoChanged.connect(self.redo_act.setEnabled)
@@ -186,17 +261,21 @@ class MainWindow(QMainWindow):
         m.addAction(a('Symmetry &Y', lambda v: self.set_sym('sym_y', v), 'Ctrl+Shift+Y', True))
 
         m = mb.addMenu('&View')
-        m.addAction(a('Zoom &In', lambda: self.canvas.set_zoom(self.canvas.zoom * 1.25), QKeySequence.ZoomIn))
-        m.addAction(a('Zoom &Out', lambda: self.canvas.set_zoom(self.canvas.zoom * 0.8), QKeySequence.ZoomOut))
+        zin = a('Zoom &In', lambda: self.canvas.set_zoom(self.canvas.zoom * 1.25), QKeySequence.ZoomIn, glyph='＋')
+        zin.setShortcuts([QKeySequence(QKeySequence.ZoomIn), QKeySequence('Ctrl+=')])  # '+' needs Shift on most layouts
+        m.addAction(zin)
+        m.addAction(a('Zoom &Out', lambda: self.canvas.set_zoom(self.canvas.zoom * 0.8), QKeySequence.ZoomOut, glyph='－'))
         m.addAction(a('&Actual Size', lambda: self.canvas.set_zoom(1.0), 'Ctrl+0'))
-        m.addAction(a('&Grid', lambda v: (setattr(self.canvas, 'show_grid', v), self.canvas.update()), 'Ctrl+G', True))
-        m.addAction(a('Onion &Skin', self.timeline.onion.setChecked, 'Ctrl+Shift+O', True))
+        m.addAction(a('&Grid', lambda v: (setattr(self.canvas, 'show_grid', v), self.canvas.update()), 'Ctrl+G', True, glyph='▦'))
+        self.onion_act = a('Onion &Skin', self.timeline.onion.setChecked, 'Ctrl+Shift+O', True, glyph='◐')
+        self.timeline.onion.toggled.connect(self.onion_act.setChecked)  # keep menu, toolbar and checkbox in step
+        m.addAction(self.onion_act)
         m.addAction(a('Canvas &Font…', self.choose_font))
         tm = m.addMenu('&Theme')
         self.theme_group = QActionGroup(self)
-        self.dark_act = a('Dark', lambda v: v and self.set_theme(True), checkable=True)
-        self.light_act = a('Light', lambda v: v and self.set_theme(False), checkable=True)
-        for x in (self.dark_act, self.light_act):
+        self.theme_acts = {}
+        for name in theme.THEMES:
+            x = self.theme_acts[name] = a(name, lambda v, n=name: v and theme.CURRENT['name'] != n and self.set_theme(n), checkable=True)
             self.theme_group.addAction(x)
             tm.addAction(x)
         pm = m.addMenu('&Panels')
@@ -226,7 +305,7 @@ class MainWindow(QMainWindow):
         m.addAction(a('Move Frame &Right', lambda: ed.move_frame(1)))
         m.addAction(a('&Previous Frame', lambda: ed.set_frame(ed.frame - 1), ','))
         m.addAction(a('&Next Frame', lambda: ed.set_frame(ed.frame + 1), '.'))
-        m.addAction(a('&Play / Pause', self.timeline.toggle_play, 'P'))
+        m.addAction(a('&Play / Pause', self.timeline.toggle_play, 'P', glyph='▶'))
 
         self.transcribe_menu = m = mb.addMenu('&Transcribe')
         m.addAction(a('&Text Box…', lambda: self.text_box(*(ed.selection or (0, 0, 30, 0)))))
@@ -319,44 +398,45 @@ class MainWindow(QMainWindow):
         return path
 
     def build_transcribe_menu(self, m):
-        m.addAction(self.act('&Image / GIF → ASCII…', self.transcribe, 'Ctrl+I'))
-        m.addAction(self.act('&Banner Text…', self.banner, 'Ctrl+B'))
+        m.addAction(self.act('&Image / GIF → ASCII…', lambda: self.from_start(self.transcribe), 'Ctrl+I', glyph='▤'))
+        m.addAction(self.act('&Banner Text…', lambda: self.from_start(self.banner), 'Ctrl+B', glyph='A'))
 
     def transcribe(self):
         dlg = TranscribeDialog(self, self.last_dir())
         if not dlg.exec():
-            return
+            return False
+        if dlg.result_kind == 'layer':
+            g = dlg.preview_grid()
+            self.float_in(g.w, g.h, g.cells, *self.ed.anchor(), 'Paste Image')
+            return True
         try:
             frames = dlg.frames()
         except (ValueError, OSError) as e:
             QMessageBox.warning(self, APP, f'Transcribe failed:\n{e}')
-            return
-        if dlg.result_kind == 'layer':
-            g = frames[0][1]
-            self.ed.float_cells(g.w, g.h, g.cells, *(self.ed.selection or (0, 0))[:2], 'Paste Image')
-            self.set_tool('select')
-            return
+            return False
         if not self.maybe_save():
-            return
+            return False
         g0 = frames[0][1]
         doc = Document(g0.w, g0.h)
         doc.frames = [Frame(d, [g]) for d, g in frames]
         self.ed.set_document(doc)
         self.path = None
         self.update_title()
+        return True
 
     def banner(self):
         dlg = BannerDialog(self, self.ed, self.last_dir())
-        if dlg.exec():
-            g = dlg.grid()
-            self.ed.float_cells(g.w, g.h, g.cells, *(self.ed.selection or (0, 0))[:2], 'Banner')
-            self.set_tool('select')
+        if not dlg.exec():
+            return False
+        g = dlg.grid()
+        self.float_in(g.w, g.h, g.cells, *self.ed.anchor(), 'Banner')
+        return True
 
     def build_particles_menu(self, m):
         def show():
             self.docks['particles'].show()
             self.docks['particles'].raise_()
-        m.addAction(self.act('&Particles Panel', show))
+        m.addAction(self.act('&Particles Panel', show, glyph='✺'))
         m.addAction(self.act('&Add Emitter', lambda: (show(), self.particles.add())))
         m.addAction(self.act('Place &Emitter', lambda: self.set_tool('emitter')))
         m.addAction(self.act('&Preview Play / Stop', self.particles.toggle_preview, 'Ctrl+Shift+P'))
@@ -383,19 +463,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f'{name}{"" if self.ed.undo.isClean() else " *"} — {APP}')
 
     # ---- theme / font ----
-    def set_theme(self, dark, save=True):
-        apply_theme(dark)
+    def set_theme(self, name, save=True):
+        t = theme.apply(name)
         for w in MainWindow.windows:
-            c = w.canvas
-            c.ink, c.paper = (QColor('#d0d0d0'), QColor('#1b1d21')) if dark else (QColor('#202020'), QColor('#ffffff'))
-            c.update()
-            act = w.dark_act if dark else w.light_act
-            act.blockSignals(True)  # avoid re-entering set_theme through the action's toggled signal
-            act.setChecked(True)
-            act.blockSignals(False)
+            w.canvas.ink, w.canvas.paper = QColor(t['ink']), QColor(t['paper'])
+            w.canvas.update()
+            for a, g in w.glyphs.items():
+                a.setIcon(theme.glyph_icon(g))
+            w.theme_combo.setCurrentText(t['name'])
+            w.start.theme.setCurrentText(t['name'])
+            w.theme_acts[t['name']].setChecked(True)  # no signal blocking: the action group must see the change
             w.timeline.rebuild()
+            w.start.logo.reset()
         if save:
-            self.settings.setValue('theme', 'dark' if dark else 'light')
+            self.settings.setValue('theme', t['name'])
 
     def choose_font(self):
         ok, font = QFontDialog.getFont(QFont(self.canvas.family, 12), self, 'Canvas Font', QFontDialog.MonospacedFonts)
@@ -418,20 +499,15 @@ class MainWindow(QMainWindow):
 
     def new_doc(self):
         if not self.maybe_save():
-            return
+            return False
         dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h)
-        if dlg.exec():
-            w, h, _, _ = dlg.values()
-            self.ed.set_document(Document(w, h))
-            self.path = None
-            self.update_title()
+        return bool(dlg.exec()) and self.reset_doc(*dlg.values()[:2])
 
     def open_dialog(self):
         if not self.maybe_save():
-            return
+            return False
         path, _ = QFileDialog.getOpenFileName(self, 'Open', self.last_dir(), OPEN_FILTER)
-        if path:
-            self.open_path(path)
+        return bool(path) and self.open_path(path)
 
     def last_dir(self):
         return self.settings.value('lastDir', os.path.expanduser('~'))
@@ -500,7 +576,7 @@ class MainWindow(QMainWindow):
         self.recent_menu.clear()
         rec = self.recent()
         for p in rec:
-            self.recent_menu.addAction(p, lambda p=p: self.maybe_save() and self.open_path(p))
+            self.recent_menu.addAction(p, lambda p=p: self.from_start(self.open_recent, p))
         if not rec:
             self.recent_menu.addAction('(none)').setEnabled(False)
 
@@ -509,8 +585,10 @@ class MainWindow(QMainWindow):
             ev.ignore()
             return
         self.timeline.timer.stop()
+        self.start.logo.stop()
         self.settings.setValue('geometry', self.saveGeometry())
-        self.settings.setValue('state', self.saveState())
+        # while the start screen hides the docks, saveState() would store them hidden
+        self.settings.setValue('state', self.editor_state if self.stack.currentWidget() is self.start else self.saveState())
         if self in MainWindow.windows:
             MainWindow.windows.remove(self)
         self.ed.undo.cleanChanged.disconnect(self.update_title)  # the stack may emit while being destroyed
@@ -532,6 +610,7 @@ class MainWindow(QMainWindow):
             self.ed.paste(t)
         else:
             self.ed.paste()
+        self.canvas.setFocus()  # so Enter commits
 
     def resize_dialog(self):
         dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h, resize=True)

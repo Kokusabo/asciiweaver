@@ -1,0 +1,918 @@
+"""One focused test per v1 feature (offscreen GUI), plus fuzz tests for every loader."""
+import atexit
+import gzip
+import json
+import os
+import random
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+_TMP = tempfile.mkdtemp(prefix='ascii-studio-feat-')
+atexit.register(shutil.rmtree, _TMP, True)
+os.environ['XDG_CONFIG_HOME'] = os.path.join(_TMP, 'config')
+os.environ['XDG_STATE_HOME'] = os.path.join(_TMP, 'state')
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from PIL import Image
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QFont, QKeySequence
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButton
+
+app = QApplication.instance() or QApplication([])
+
+from ascii_studio import convert, fileio, panels, particles, theme, window
+from ascii_studio.canvas import GridView
+from ascii_studio.dialogs import BannerDialog, TranscribeDialog
+from ascii_studio.model import EMPTY, Document, Grid, composite
+from ascii_studio.window import MainWindow
+
+SHIFT = Qt.ShiftModifier
+
+
+def tmp():
+    return tempfile.mkdtemp(dir=_TMP)
+
+
+def sample_image(path, size=(160, 100)):
+    img = Image.new('RGB', size)
+    img.putdata([((x * 255) // size[0], (y * 255) // size[1], 128) for y in range(size[1]) for x in range(size[0])])
+    img.save(path)
+    return path
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.w = MainWindow()
+        self.w.resize(1400, 900)
+        self.w.show()
+        self.w.show_start(False)
+        QTest.qWaitForWindowExposed(self.w)
+        self.ed, self.c = self.w.ed, self.w.canvas
+        self.c.setFocus()
+
+    def tearDown(self):
+        self.ed.flush()  # a pending paste would make close() ask to save
+        self.ed.undo.setClean()
+        self.w.close()
+        app.processEvents()
+
+    def pt(self, x, y):
+        return QPoint(x * self.c.cw + self.c.cw // 2, y * self.c.chh + self.c.chh // 2)
+
+    def drag(self, tool, *cells, mods=Qt.NoModifier):
+        self.w.set_tool(tool)
+        QTest.mousePress(self.c, Qt.LeftButton, mods, self.pt(*cells[0]))
+        for p in cells[1:]:
+            QTest.mouseMove(self.c, self.pt(*p))
+        QTest.mouseRelease(self.c, Qt.LeftButton, mods, self.pt(*cells[-1]))
+
+    def ch(self, x, y):
+        return self.ed.grid().get(x, y)[0]
+
+    def row(self, y, x0=0, x1=80):
+        return ''.join(self.ch(x, y) for x in range(x0, x1))
+
+    def put(self, x, y, c='x', fg=None, bg=None):
+        self.ed.put(x, y, (c, fg, bg))
+        self.ed.end('t')
+
+
+class TestTools(Base):
+    def check(self, tool, *cells, mods=Qt.NoModifier):
+        """Drag a tool: it must change the layer in exactly one undo step, and undo/redo must restore it."""
+        ed = self.ed
+        before, n = list(ed.grid().cells), ed.undo.count()
+        self.drag(tool, *cells, mods=mods)
+        after = list(ed.grid().cells)
+        self.assertNotEqual(before, after, tool)
+        self.assertEqual(ed.undo.count(), n + 1, tool)
+        ed.undo.undo()
+        self.assertEqual(ed.grid().cells, before, tool)
+        ed.undo.redo()
+        self.assertEqual(ed.grid().cells, after, tool)
+        return after
+
+    def test_pencil_sizes_and_round(self):
+        for size, rnd in ((1, False), (3, False), (5, True)):
+            self.ed.opts.update(size=size, round=rnd)
+            self.check('pencil', (10, 10), (14, 12))
+            self.ed.undo.clear()
+            self.ed.doc.frames[0].grids[0] = Grid(80, 25)
+
+    def test_eraser(self):
+        self.ed.opts['fill'] = True
+        self.drag('rect', (5, 5), (15, 10))
+        self.check('eraser', (6, 6), (12, 6))
+        self.assertEqual(self.row(6, 6, 13), '       ')
+        self.assertEqual(self.ch(8, 8), '#')
+
+    def test_line_modes(self):
+        for mode in ('char', 'auto', 'box'):
+            self.ed.opts['line_mode'] = mode
+            self.check('line', (3, 3), (20, 3))
+            self.check('line', (3, 6), (12, 12))
+        self.ed.opts['line_mode'] = 'auto'
+        self.drag('line', (30, 3), (40, 3))
+        self.drag('line', (30, 5), (30, 9))
+        self.assertEqual((self.ch(35, 3), self.ch(30, 7)), ('-', '|'))
+
+    def test_rect_and_ellipse_modes(self):
+        for box in ('none', 'single', 'double', 'heavy', 'rounded'):
+            self.ed.opts['box'] = box
+            self.check('rect', (2, 2), (12, 8))
+        for fill in (False, True):
+            self.ed.opts.update(fill=fill, box='none')
+            self.check('rect', (20, 2), (30, 8))
+            self.check('ellipse', (40, 2), (50, 8))
+        self.check('rect', (2, 15), (12, 20), mods=SHIFT)
+        self.check('ellipse', (40, 15), (50, 20), mods=SHIFT)
+
+    def test_connector_heads(self):
+        self.ed.opts['box'] = 'single'
+        for heads in ('end', 'both', 'none'):
+            self.ed.opts['heads'] = heads
+            self.check('connector', (5, 5), (20, 12))
+
+    def test_fill_modes(self):
+        self.ed.opts['box'] = 'single'
+        self.drag('rect', (5, 5), (20, 10))
+        self.ed.set_char('.')
+        for contiguous in (True, False):
+            for match in ('both', 'char', 'color'):
+                self.ed.opts.update(contiguous=contiguous, match=match)
+                self.check('fill', (10, 7))
+                self.ed.set_char('o' if self.ed.ch == '.' else '.')
+        self.ed.opts.update(contiguous=True, match='both')
+        self.ed.clear_layer()
+        self.drag('rect', (5, 5), (20, 10))
+        self.ed.set_char('#')
+        self.drag('fill', (10, 7))
+        self.assertEqual(self.ch(6, 6), '#')
+        self.assertEqual(self.ch(40, 20), ' ')  # contiguous fill stopped at the box
+
+    def test_spray_shade_picker_text_textbox_emitter(self):
+        self.ed.opts.update(density=50, size=3)
+        self.check('spray', (30, 10), (34, 12))
+        self.ed.opts['size'] = 1
+        self.put(5, 5, '▒')
+        self.check('shade', (5, 5))
+        self.assertEqual(self.ch(5, 5), '▓')
+        self.check('shade', (5, 5), mods=SHIFT)
+        self.assertEqual(self.ch(5, 5), '▒')
+        self.put(7, 7, 'Q', fg=0xff0000)
+        self.drag('picker', (7, 7))
+        self.assertEqual((self.ed.ch, self.ed.fg), ('Q', 0xff0000))
+        self.drag('text', (3, 3))
+        QTest.keyClicks(self.c, 'Hi')
+        QTest.keyClick(self.c, Qt.Key_Return)
+        QTest.keyClicks(self.c, 'yo')
+        QTest.keyClick(self.c, Qt.Key_Backspace)
+        QTest.keyClick(self.c, Qt.Key_Escape)
+        self.assertEqual((self.row(3, 3, 5), self.row(4, 3, 5)), ('Hi', 'y '))
+        got = []
+        self.ed.textBoxRequested.connect(lambda *a: got.append(a))
+        with mock.patch.object(window.TextBoxDialog, 'exec', lambda s: 0):  # the window opens a modal dialog on this signal
+            self.drag('textbox', (10, 10), (20, 14))
+        self.assertEqual(got, [(10, 10, 11, 5)])
+        self.w.set_tool('emitter')
+        QTest.mouseClick(self.c, Qt.LeftButton, Qt.NoModifier, self.pt(5, 5))  # no emitters: message, no crash
+        self.w.particles.add()
+        self.drag('emitter', (12, 9))
+        self.assertEqual((self.ed.emitters[0].x, self.ed.emitters[0].y), (12, 9))
+        self.ed.emitters[0].shape = 'area'
+        self.drag('emitter', (2, 2), (6, 5))
+        e = self.ed.emitters[0]
+        self.assertEqual((e.x, e.y, e.w, e.h), (2, 2, 5, 4))
+
+    def test_locked_layer_blocks_every_painting_tool(self):
+        self.ed.set_layer_attr(0, locked=True)
+        for tool in ('pencil', 'line', 'rect', 'ellipse', 'fill', 'spray', 'connector'):
+            self.drag(tool, (3, 3), (9, 8))
+        self.assertTrue(all(c == EMPTY for c in self.ed.grid().cells))
+
+
+class TestSelection(Base):
+    def test_move_nudge_commit_cancel(self):
+        ed = self.ed
+        for x, c in enumerate('abc'):
+            self.put(x + 2, 2, c)
+        self.drag('select', (2, 2), (4, 2))
+        self.assertEqual(ed.selection, (2, 2, 3, 1))
+        self.drag('select', (3, 2), (3, 6))            # drag moves the content
+        self.assertIsNotNone(ed.floating)
+        self.assertEqual(self.row(2, 2, 5), '   ')
+        QTest.keyClick(self.c, Qt.Key_Right)           # nudge
+        QTest.keyClick(self.c, Qt.Key_Return)          # commit
+        self.assertIsNone(ed.floating)
+        self.assertEqual(self.row(6, 3, 6), 'abc')
+        ed.undo.undo()
+        self.assertEqual(self.row(2, 2, 5), 'abc')
+        ed.undo.redo()
+        self.assertEqual(self.row(6, 3, 6), 'abc')
+        ed.set_selection((3, 6, 3, 1))
+        QTest.keyClick(self.c, Qt.Key_Down)            # arrows lift a selection
+        QTest.keyClick(self.c, Qt.Key_Escape)          # cancel restores
+        self.assertEqual(self.row(6, 3, 6), 'abc')
+        self.assertIsNone(ed.floating)
+        QTest.keyClick(self.c, Qt.Key_Escape)
+        self.assertIsNone(ed.selection)
+
+    def test_select_all_deselect_and_clamp(self):
+        self.drag('select', (70, 20), (200, 100))      # dragging outside clamps to the canvas
+        self.assertEqual(self.ed.selection, (70, 20, 10, 5))
+        self.ed.set_selection(None)
+        self.ed.set_selection((0, 0, self.ed.doc.w, self.ed.doc.h))
+        self.assertEqual(self.ed.selection[2:], (80, 25))
+
+
+class TestEditing(Base):
+    def test_clipboard_internal_and_external(self):
+        ed = self.ed
+        self.put(1, 1, 'R', fg=0xff0000)
+        ed.set_selection((1, 1, 1, 1))
+        self.w.copy()
+        self.assertEqual(QApplication.clipboard().text(), 'R')
+        self.w.paste()
+        self.assertEqual(ed.floating['cells'][0], ('R', 0xff0000, None))  # own copy keeps colors
+        ed.commit_floating()
+        QApplication.clipboard().setText('ab\n\tcd')
+        ed.set_selection(None)
+        self.w.paste()
+        f = ed.floating
+        self.assertEqual((f['w'], f['h']), (10, 2))                      # tab expanded to 8
+        self.assertEqual(f['cells'][0][0], 'a')
+        ed.cancel_floating()
+        self.w.cut()  # nothing selected: cut of whole canvas must not crash or blank other layers
+        self.assertEqual(len(ed.doc.layers), 1)
+
+    def test_flip_fill_crop_resize_clear_with_undo(self):
+        ed = self.ed
+        for x, c in enumerate('ab/'):
+            self.put(x, 0, c)
+        ed.set_selection((0, 0, 3, 1))
+        ed.flip(True)
+        self.assertEqual(self.row(0, 0, 3), '\\da')  # mirror_char turns b into d
+        ed.undo.undo()
+        self.assertEqual(self.row(0, 0, 3), 'ab/')
+        ed.set_selection((0, 0, 1, 3))
+        ed.flip(False)
+        self.assertEqual(self.ch(0, 2), 'a')
+        ed.undo.undo()
+        ed.set_selection((5, 5, 3, 2))
+        ed.set_char('#')
+        ed.fill_selection()
+        self.assertEqual(self.row(5, 5, 8) + self.row(6, 5, 8), '######')
+        self.assertEqual(self.ch(8, 5), ' ')
+        ed.undo.undo()
+        self.assertEqual(self.row(5, 5, 8), '   ')
+        ed.set_selection((0, 0, 3, 1))
+        ed.crop_to_selection()
+        self.assertEqual((ed.doc.w, ed.doc.h), (3, 1))
+        self.assertEqual(self.row(0, 0, 3), 'ab/')
+        ed.undo.undo()
+        self.assertEqual((ed.doc.w, ed.doc.h), (80, 25))
+        ed.resize(100, 30, 2, 1)
+        self.assertEqual((ed.doc.w, ed.doc.h, self.ch(2, 1)), (100, 30, 'a'))
+        ed.undo.undo()
+        self.assertEqual((ed.doc.w, ed.doc.h, self.ch(0, 0)), (80, 25, 'a'))
+        ed.clear_layer()
+        self.assertTrue(all(c == EMPTY for c in ed.grid().cells))
+        ed.undo.undo()
+        self.assertEqual(self.ch(0, 0), 'a')
+
+    def test_delete_and_nothing_selected(self):
+        ed = self.ed
+        self.put(2, 2, 'z')
+        ed.delete()
+        self.assertEqual(self.ch(2, 2), 'z')
+        ed.set_selection((2, 2, 1, 1))
+        ed.delete()
+        self.assertEqual(self.ch(2, 2), ' ')
+        ed.undo.undo()
+        self.assertEqual(self.ch(2, 2), 'z')
+
+    def test_symmetry_and_masks(self):
+        ed = self.ed
+        ed.sym_x = ed.sym_y = True
+        ed.set_char('/')
+        self.drag('pencil', (2, 2))
+        self.assertEqual([self.ch(2, 2), self.ch(77, 2), self.ch(2, 22), self.ch(77, 22)], ['/', '\\', '\\', '/'])
+        self.assertEqual(ed.undo.count(), 1)
+        ed.undo.undo()
+        self.assertEqual(self.ch(77, 22), ' ')
+        ed.sym_x = ed.sym_y = False
+        ed.set_char('#')
+        self.put(10, 10, 'k', fg=0x00ff00, bg=0x0000ff)
+        ed.set_colors(fg=0xff0000, bg=0xffffff)
+        ed.mask.update(ch=True, fg=False, bg=False)
+        self.drag('pencil', (10, 10))
+        self.assertEqual(ed.grid().get(10, 10), ('#', 0x00ff00, 0x0000ff))
+        ed.mask.update(ch=False, fg=True, bg=False)
+        self.drag('pencil', (10, 10))
+        self.assertEqual(ed.grid().get(10, 10), ('#', 0xff0000, 0x0000ff))
+        ed.mask.update(ch=False, fg=False, bg=True)
+        self.drag('pencil', (10, 10))
+        self.assertEqual(ed.grid().get(10, 10), ('#', 0xff0000, 0xffffff))
+
+    def test_undo_redo_actions_and_swap_defaults(self):
+        ed = self.ed
+        self.drag('pencil', (1, 1), (5, 1))
+        self.w.undo_act.trigger()
+        self.assertEqual(self.row(1, 1, 6), '     ')
+        self.w.redo_act.trigger()
+        self.assertEqual(self.row(1, 1, 6), '#####')
+        ed.set_colors(fg=1, bg=2)
+        self.w.by_name['Swap Colors'].trigger()
+        self.assertEqual((ed.fg, ed.bg), (2, 1))
+        self.w.by_name['Default Colors'].trigger()
+        self.assertEqual((ed.fg, ed.bg), (None, None))
+        self.w.brush_size(1)
+        self.assertEqual(ed.opts['size'], 2)
+
+
+class TestLayersFrames(Base):
+    def test_layer_operations(self):
+        ed = self.ed
+        self.put(1, 1, 'a')
+        ed.add_layer()
+        self.put(2, 2, 'b')
+        self.assertEqual((len(ed.doc.layers), ed.layer), (2, 1))
+        ed.duplicate_layer()
+        self.assertEqual((len(ed.doc.layers), self.ch(2, 2)), (3, 'b'))
+        ed.move_layer(-1)
+        self.assertEqual(ed.layer, 1)
+        ed.undo.undo()
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.layers), 2)
+        ed.undo.redo()
+        ed.undo.redo()
+        ed.set_layer_attr(2, visible=False)
+        self.assertEqual(composite(ed.doc.layers, ed.doc.frames[0]).get(2, 2)[0], 'b')  # layer 1 still shows it
+        ed.delete_layer()
+        self.assertEqual(len(ed.doc.layers), 2)
+        ed.merge_down()
+        self.assertEqual(len(ed.doc.layers), 1)
+        self.assertEqual((self.ch(1, 1), self.ch(2, 2)), ('a', 'b'))
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.layers), 2)
+        ed.set_layer(0)
+        ed.merge_down()  # bottom layer: nothing happens
+        self.assertEqual(len(ed.doc.layers), 2)
+        ed.set_layer_attr(0, name='Renamed')
+        self.assertEqual(ed.doc.layers[0].name, 'Renamed')
+        self.w.docks['layers'].widget().rebuild()
+        ed.delete_layer()
+        ed.delete_layer()  # last layer is protected
+        self.assertEqual(len(ed.doc.layers), 1)
+
+    def test_frame_operations_playback_onion(self):
+        ed = self.ed
+        self.put(1, 1, 'a')
+        ed.add_frame(duplicate=True)
+        self.assertEqual((ed.frame, self.ch(1, 1)), (1, 'a'))
+        ed.add_frame()
+        self.assertEqual((ed.frame, self.ch(1, 1)), (2, ' '))
+        ed.move_frame(-1)
+        self.assertEqual(ed.frame, 1)
+        ed.set_duration(250)
+        self.assertEqual(ed.doc.frames[1].duration_ms, 250)
+        ed.set_duration(40, all_frames=True)
+        self.assertEqual({f.duration_ms for f in ed.doc.frames}, {40})
+        ed.delete_frame()
+        self.assertEqual(len(ed.doc.frames), 2)
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.frames), 3)
+        tl = self.w.timeline
+        ed.set_frame(0)
+        tl.toggle_play()
+        self.assertTrue(tl.timer.isActive())
+        tl.tick()
+        self.assertEqual(ed.frame, 1)
+        tl.tick(); tl.tick()
+        self.assertEqual(ed.frame, 0)        # looped
+        tl.loop.setChecked(False)
+        ed.set_frame(2)
+        tl.tick()                            # end without loop stops playback
+        self.assertFalse(tl.timer.isActive())
+        # onion skin: menu action, toolbar action and checkbox are one switch
+        tl.onion.setChecked(True)
+        self.assertTrue(self.w.onion_act.isChecked() and self.c.onion)
+        self.w.onion_act.setChecked(False)
+        self.assertFalse(tl.onion.isChecked() or self.c.onion)
+        self.w.onion_act.setChecked(True)
+        self.c.grab()  # paints the onion layers without error
+        self.assertEqual(tl.list.count(), 3)
+
+    def test_layers_panel_rename_only_on_name_column(self):
+        lp = self.w.docks['layers'].widget()
+        it = lp.tree.topLevelItem(0)
+        with mock.patch.object(QInputDialog, 'getText', return_value=('New name', True)) as gt:
+            lp.tree.itemDoubleClicked.emit(it, 0)
+            lp.tree.itemDoubleClicked.emit(it, 1)
+            gt.assert_not_called()
+            lp.tree.itemDoubleClicked.emit(it, 2)
+            gt.assert_called_once()
+        self.assertEqual(self.ed.doc.layers[0].name, 'New name')
+
+
+class TestTranscribe(Base):
+    def setUp(self):
+        super().setUp()
+        self.img = sample_image(os.path.join(tmp(), 'g.png'))
+
+    def test_every_mode(self):
+        dlg = TranscribeDialog(self.w)
+        self.assertTrue(dlg.load(self.img))
+        self.assertEqual(dlg.width.maximum(), 500)
+        for i in range(dlg.mode.count()):
+            dlg.mode.setCurrentIndex(i)
+            for ramp in range(dlg.ramp.count()):
+                dlg.ramp.setCurrentIndex(ramp)
+                dlg.refresh()
+                self.assertGreater(dlg.view.grid.w, 0)
+        dlg.mode.setCurrentIndex(0)
+        dlg.dither.setChecked(True)
+        dlg.invert.setChecked(True)
+        dlg.color.setChecked(False)
+        dlg.custom.setText('x')       # one-character ramp with dither used to divide by zero
+        dlg.ramp.setCurrentText('Custom')
+        dlg.refresh()
+        dlg.width.setValue(500)
+        dlg.mode.setCurrentIndex(2)
+        dlg.refresh()
+        self.assertEqual(dlg.view.grid.w, 500)
+        with mock.patch.object(window.QMessageBox, 'warning'):
+            self.assertFalse(dlg.load(os.path.join(tmp(), 'nope.png')))
+
+    def test_animated_gif_and_odd_frame_sizes(self):
+        d = tmp()
+        frames = [Image.new('RGB', (40 + 10 * i, 30), (i * 80, 0, 0)) for i in range(3)]
+        p = os.path.join(d, 'a.gif')
+        frames[0].save(p, save_all=True, append_images=frames[1:], duration=[50, 70, 90], loop=0)
+        img = convert.load_image(p)
+        out = convert.gif_to_frames(img, width=20)
+        self.assertEqual(len(out), 3)
+        self.assertEqual({(g.w, g.h) for _, g in out}, {(out[0][1].w, out[0][1].h)})
+        self.assertEqual([dur for dur, _ in out], [50, 70, 90])
+        sizes = iter([(10, 5), (12, 6), (8, 9)])
+        with mock.patch.object(convert, 'image_to_grid', side_effect=lambda *a, **k: Grid(*next(sizes))):
+            out = convert.gif_to_frames(img)  # frames that really differ in size are normalised to frame 0
+        self.assertEqual({(g.w, g.h) for _, g in out}, {(10, 5)})
+        with mock.patch.object(window.TranscribeDialog, 'exec', lambda s: (s.load(p), s.finish('new'), 1)[2]):
+            self.assertTrue(self.w.transcribe())
+        self.assertEqual(len(self.ed.doc.frames), 3)
+        self.assertEqual({(g.w, g.h) for f in self.ed.doc.frames for g in f.grids}, {(self.ed.doc.w, self.ed.doc.h)})
+        self.c.grab()
+
+    def test_paste_into_layer_uses_preview_not_all_frames(self):
+        d = tmp()
+        frames = [Image.new('RGB', (40, 30), (i * 80, 0, 0)) for i in range(3)]
+        p = os.path.join(d, 'a.gif')
+        frames[0].save(p, save_all=True, append_images=frames[1:], duration=50, loop=0)
+        with mock.patch.object(window.TranscribeDialog, 'exec', lambda s: (s.load(p), s.finish('layer'), 1)[2]), \
+                mock.patch.object(convert, 'gif_to_frames') as gf:
+            self.assertTrue(self.w.transcribe())
+            gf.assert_not_called()
+        self.assertIsNotNone(self.ed.floating)
+        self.assertEqual(len(self.ed.doc.frames), 1)
+        self.assertEqual(self.ed.tool.name, 'select')
+        self.assertTrue(self.c.hasFocus())
+
+
+class TestBanner(Base):
+    def test_every_style(self):
+        b = BannerDialog(self.w, self.ed)
+        b.text.setPlainText('Hi 1!\nok')
+        for s in convert.STYLES:
+            b.style.setCurrentText(s)
+            g = b.grid()
+            self.assertTrue(any(c[0] != ' ' for c in g.cells), s)
+
+    def test_flf_font_and_banner_to_canvas(self):
+        d = tmp()
+        p = os.path.join(d, 't.flf')
+        with open(p, 'w') as f:
+            f.write('flf2a$ 2 2 8 0 1\ncomment\n' + ''.join(f'{chr(c) if chr(c) != "@" else "a"}@\n{chr(c) if chr(c) != "@" else "a"}@@\n'
+                                                           for c in range(32, 127)))
+        b = BannerDialog(self.w, self.ed)
+        b.add_font(p)
+        b.text.setPlainText('AB')
+        self.assertEqual(b.style.currentText(), 'FIGlet: t.flf')
+        self.assertEqual((b.grid().w, b.grid().h), (2, 2))
+        with mock.patch.object(window.BannerDialog, 'exec', lambda s: 1):
+            self.assertTrue(self.w.banner())
+        self.assertIsNotNone(self.ed.floating)
+        self.assertTrue(self.c.hasFocus())
+        QTest.keyClick(self.c, Qt.Key_Return)
+        self.assertIsNone(self.ed.floating)
+        with mock.patch.object(window.BannerDialog, 'exec', lambda s: 0):
+            self.assertFalse(self.w.banner())
+
+    def test_text_box_to_canvas(self):
+        with mock.patch.object(window.TextBoxDialog, 'exec', lambda s: 1):
+            self.w.text_box(2, 2, 20, 0)
+        self.assertEqual(self.ed.tool.name, 'select')
+        self.assertTrue(self.c.hasFocus())
+        self.ed.commit_floating()
+        self.assertEqual(self.ch(2, 2), '┌')
+
+
+class TestParticles(Base):
+    def test_every_preset_preview_and_bake(self):
+        p = self.w.particles
+        for name in particles.PRESETS:
+            self.ed.emitters.clear()
+            self.ed.emitter_index = -1
+            p.preset.setCurrentText(name)
+            p.add()
+            p.toggle_preview()
+            for _ in range(6):
+                p.step()
+            p.toggle_preview()
+            p.frames.setValue(10)
+            n = len(self.ed.doc.layers)
+            p.bake()
+            self.assertEqual(len(self.ed.doc.layers), n + 1, name)
+            self.assertTrue(any(c[0] != ' ' for f in self.ed.doc.frames for c in f.grids[-1].cells), name)
+            self.ed.undo.undo()
+            self.assertEqual(len(self.ed.doc.layers), n, name)
+        p.remove()
+        self.assertEqual(self.ed.emitters, [])
+
+    def test_bake_into_current_layer_and_without_emitters(self):
+        msgs = []
+        self.ed.message.connect(msgs.append)
+        self.ed.bake_particles(3)
+        self.assertEqual(msgs[-1], 'No emitters to bake')
+        self.w.particles.add()
+        self.ed.bake_particles(4, new_layer=False)
+        self.assertEqual((len(self.ed.doc.layers), len(self.ed.doc.frames)), (1, 4))
+
+
+class TestExportsImports(Base):
+    def setUp(self):
+        super().setUp()
+        ed = self.ed
+        ed.opts['box'] = 'single'
+        ed.set_colors(fg=0xff8800, bg=0x001122)
+        self.drag('rect', (2, 2), (12, 6))
+        ed.set_colors(fg=None, bg=None)
+        ed.set_char('é')
+        self.drag('pencil', (20, 3), (25, 3))
+        ed.add_frame(duplicate=True)
+        self.put(30, 20, 'Z')  # frames must differ or the GIF encoder merges them
+        self.d = tmp()
+
+    def test_every_export_and_reopen(self):
+        w, d = self.w, self.d
+        out = {}
+        for kind, name, opt in (('txt', 'a.txt', {}), ('ans', 'a.ans', {'mode': 'truecolor'}), ('ans', 'b.ans', {'mode': '256'}),
+                                ('ans', 'c.ans', {'mode': '16'}), ('html', 'a.html', {}), ('png', 'a.png', {'px': 10}),
+                                ('gif', 'a.gif', {'px': 8}), ('player.html', 'p.html', {}), ('py', 'p.py', {'mode': '16'})):
+            out[name] = w.export(kind, os.path.join(d, name), **opt)
+            self.assertGreater(os.path.getsize(out[name]), 0, name)
+        fd = os.path.join(d, 'f')
+        os.mkdir(fd)
+        w.export('frames', fd)
+        self.assertEqual(len(os.listdir(fd)), 2)
+        with open(out['p.py']) as f:
+            compile(f.read(), 'p.py', 'exec')
+        with open(out['a.html']) as f:
+            self.assertIn('<pre', f.read())
+        self.assertEqual(Image.open(out['a.gif']).n_frames, 2)
+        self.assertEqual(Image.open(out['a.png']).mode, 'RGBA')
+        want = self.ed.composite().rows()
+        for name in ('a.txt', 'a.ans', 'b.ans', 'c.ans'):
+            self.assertTrue(w.open_path(out[name]), name)
+            got = self.ed.grid().rows()
+            self.assertEqual([r.rstrip() for r in got[:7]], [r.rstrip() for r in want[:7]], name)
+            self.assertIsNone(w.path)  # imports never overwrite the source file
+
+    def test_astudio_save_reopen(self):
+        path = os.path.join(self.d, 'doc.astudio')
+        self.w.path = path
+        self.ed.set_frame(0)
+        self.put(1, 1, 'q')
+        self.assertTrue(self.w.save())
+        self.assertTrue(self.w.open_path(path))
+        self.assertEqual(self.w.path, path)
+        self.assertEqual(self.ch(1, 1), 'q')
+        self.assertEqual(self.w.recent()[0], os.path.abspath(path))
+
+    def test_export_cancel_and_failure(self):
+        with mock.patch.object(window.QFileDialog, 'getSaveFileName', return_value=('', '')):
+            self.assertIsNone(self.w.export('txt'))
+        with mock.patch.object(window.QMessageBox, 'warning') as warn:
+            self.assertIsNone(self.w.export('txt', os.path.join(self.d, 'no', 'such', 'dir', 'x.txt')))
+            warn.assert_called_once()
+
+
+class TestThemesStartFont(Base):
+    def test_all_themes(self):
+        w = self.w
+        for name, t in theme.THEMES.items():
+            w.set_theme(name)
+            self.assertEqual(self.c.paper.name(), t['paper'])
+            self.assertEqual(self.c.ink.name(), t['ink'])
+            self.assertTrue(w.theme_acts[name].isChecked())
+            self.assertEqual(w.theme_combo.currentText(), name)
+            self.assertEqual(w.start.theme.currentText(), name)
+            self.assertEqual(w.settings.value('theme'), name)
+            self.assertEqual(theme.CURRENT['name'], name)
+            self.assertFalse(next(iter(w.glyphs)).icon().isNull())
+            w.grab()
+        w.theme_acts['Phosphor'].trigger()
+        self.assertEqual(theme.CURRENT['name'], 'Phosphor')
+        w.theme_combo.textActivated.emit('Synthwave')
+        self.assertEqual(self.c.paper.name(), theme.THEMES['Synthwave']['paper'])
+        w.set_theme('Nonsense', save=False)       # unknown name falls back to the default
+        self.assertEqual(theme.CURRENT['name'], theme.DEFAULT)
+        w.set_theme('Paper')
+        w2 = MainWindow()
+        self.assertEqual(theme.CURRENT['name'], 'Paper')   # next window reads the saved theme
+        w2.close()
+        w.set_theme('Midnight')
+
+    def test_gridview_follows_theme(self):
+        v = GridView()
+        v.set_grid(Grid(3, 3))
+        v.show()
+        self.w.set_theme('Paper')
+        self.assertEqual(v.grab().toImage().pixelColor(0, 0).name(), theme.THEMES['Paper']['paper'])
+        v.close()
+        self.w.set_theme('Midnight')
+
+    def test_start_screen_buttons(self):
+        q = mock.patch.object(window.QMessageBox, 'question', return_value=window.QMessageBox.Discard)
+        q.start()  # earlier steps leave the document dirty; never let a modal prompt block the test
+        self.addCleanup(q.stop)
+        w = MainWindow()
+        self.assertIs(w.stack.currentWidget(), w.start)
+        self.assertTrue(w.start.logo.timer.isActive())
+        self.assertTrue(all(d.isHidden() for d in w.docks.values()))
+        newb = [b for b in w.start.findChildren(QPushButton) if 'New canvas' in b.text() and '120' in b.text()][0]
+        newb.click()
+        self.assertEqual((w.ed.doc.w, w.ed.doc.h), (120, 40))
+        self.assertIsNot(w.stack.currentWidget(), w.start)
+        self.assertFalse(w.start.logo.timer.isActive())
+        self.assertTrue(all(not d.isHidden() for d in w.docks.values()))
+        w.by_name['Start Screen'].trigger()
+        self.assertIs(w.stack.currentWidget(), w.start)
+        for text, target, ret in (('Custom size', 'SizeDialog', 1), ('Banner text', 'BannerDialog', 1)):
+            b = [x for x in w.start.findChildren(QPushButton) if text in x.text()][0]
+            with mock.patch.object(getattr(window, target), 'exec', lambda s, r=ret: r):
+                b.click()
+            self.assertIsNot(w.stack.currentWidget(), w.start, text)
+            w.show_start(True)
+        img = sample_image(os.path.join(tmp(), 'i.png'))
+        b = [x for x in w.start.findChildren(QPushButton) if 'Image / GIF' in x.text()][0]
+        with mock.patch.object(window.TranscribeDialog, 'exec', lambda s: (s.load(img), s.finish('new'), 1)[2]):
+            b.click()
+        self.assertIsNot(w.stack.currentWidget(), w.start)
+        w.show_start(True)
+        p = os.path.join(tmp(), 'r.astudio')
+        fileio.save_astudio(w.ed.doc, p)
+        w.add_recent(p)
+        b = [x for x in w.start.findChildren(QPushButton) if 'Open file' in x.text()][0]
+        with mock.patch.object(window.QFileDialog, 'getOpenFileName', return_value=(p, '')):
+            b.click()
+        self.assertEqual(w.path, p)
+        w.show_start(True)
+        self.assertEqual(w.start.recent.item(0).data(Qt.UserRole), os.path.abspath(p))
+        w.path = None
+        w.start.recent.itemClicked.emit(w.start.recent.item(0))
+        self.assertEqual(w.path, p)
+        self.assertIsNot(w.stack.currentWidget(), w.start)
+        w.show_start(True)
+        [x for x in w.start.findChildren(QPushButton) if 'Continue' in x.text()][0].click()
+        self.assertIsNot(w.stack.currentWidget(), w.start)
+        w.show_start(False)  # idempotent
+        w.show_start(True)
+        w.ed.flush()
+        w.ed.undo.setClean()
+        w.close()  # closing on the start screen must save the editor layout, not the hidden one
+        w3 = MainWindow()
+        w3.show_start(False)
+        self.assertTrue(all(not d.isHidden() for d in w3.docks.values()))
+        w3.close()
+
+    def test_failed_start_actions_stay_on_start_screen(self):
+        w = MainWindow()
+        with mock.patch.object(window.QFileDialog, 'getOpenFileName', return_value=('', '')):
+            w.from_start(w.open_dialog)
+        with mock.patch.object(window.BannerDialog, 'exec', lambda s: 0):
+            w.from_start(w.banner)
+        with mock.patch.object(window.QMessageBox, 'warning'):
+            w.from_start(w.open_recent, os.path.join(tmp(), 'gone.astudio'))
+        self.assertIs(w.stack.currentWidget(), w.start)
+        w.close()
+
+    def test_font_change(self):
+        with mock.patch.object(QFontDialog, 'getFont', return_value=(True, QFont('DejaVu Sans Mono'))):
+            self.w.choose_font()
+        self.assertEqual(self.w.settings.value('font'), 'DejaVu Sans Mono')
+        self.assertEqual(self.c.width(), self.ed.doc.w * self.c.cw)
+        self.c.base_px = 24
+        self.c.update_metrics()
+        self.assertGreater(self.c.cw, 10)
+        self.w.settings.remove('font')
+
+
+class TestGuiRegressions(Base):
+    def test_paste_lands_on_hovered_cell(self):
+        QTest.mouseMove(self.c, self.pt(12, 7))
+        self.ed.paste('hi')
+        self.assertEqual((self.ed.floating['x'], self.ed.floating['y']), (12, 7))
+        self.ed.cancel_floating()
+        self.ed.hover = (500, 500)
+        self.ed.paste('hi')
+        self.assertEqual((self.ed.floating['x'], self.ed.floating['y']), (79, 24))  # clamped inside the canvas
+        self.ed.cancel_floating()
+
+    def test_paste_via_window_focuses_canvas(self):
+        self.w.docks['chars'].widget().entry.setFocus()
+        QApplication.clipboard().setText('zz')
+        self.w.paste()
+        self.assertTrue(self.c.hasFocus())
+
+    def test_text_caret_stays_inside_canvas(self):
+        self.drag('text', (0, 0))
+        for k in (Qt.Key_Left, Qt.Key_Up, Qt.Key_Backspace):
+            QTest.keyClick(self.c, k)
+        self.assertEqual(self.w.tools['text'].caret, (0, 0))
+        self.drag('text', (79, 24))
+        for k in (Qt.Key_Right, Qt.Key_Down, Qt.Key_Return):
+            QTest.keyClick(self.c, k)
+        QTest.keyClicks(self.c, 'abc')
+        x, y = self.w.tools['text'].caret
+        self.assertTrue(0 <= x < 80 and 0 <= y < 25)
+        QTest.keyClick(self.c, Qt.Key_Escape)
+
+    def test_fill_selection_without_selection(self):
+        msgs = []
+        self.ed.message.connect(msgs.append)
+        self.w.by_name['Fill Selection'].trigger()
+        self.assertEqual(msgs, ['No selection'])
+        self.assertTrue(all(c == EMPTY for c in self.ed.grid().cells))
+        self.assertEqual(self.ed.undo.count(), 0)
+
+    def test_zoom_keys_and_canvas_hover(self):
+        keys = [k.toString() for k in self.w.by_name['Zoom In'].shortcuts()]
+        self.assertIn('Ctrl+=', keys)
+        z = self.c.zoom
+        self.w.by_name['Zoom In'].trigger()
+        self.assertGreater(self.c.zoom, z)
+        self.w.by_name['Zoom Out'].trigger()
+        self.assertEqual(self.c.cursor().shape(), Qt.CrossCursor)
+        self.ed.opts.update(size=3, round=False)
+        self.w.set_tool('pencil')
+        QTest.mouseMove(self.c, self.pt(10, 10))
+        self.assertEqual(self.c.hover_cell, (10, 10))
+        self.c.grab()  # paints the 3x3 footprint
+        QApplication.sendEvent(self.c, QEvent(QEvent.Leave))
+        self.assertIsNone(self.c.hover_cell)
+        self.assertEqual(self.ed.hover, (10, 10))  # pastes still know the last position
+        self.ed.opts['size'] = 1
+
+    def test_toolbars_and_no_tools_dock(self):
+        names = {tb.objectName() for tb in self.w.findChildren(window.QToolBar)}
+        self.assertEqual(names, {'tools', 'main'})
+        self.assertFalse(hasattr(panels, 'ToolsPanel'))
+        self.assertNotIn('tools', self.w.docks)
+        tools_bar = self.w.toolbars[0]
+        self.assertEqual(len(tools_bar.actions()), len(self.w.tools))
+        self.assertTrue(all(not a.icon().isNull() for a in tools_bar.actions()))
+        self.w.show_start(True)
+        self.assertTrue(all(tb.isHidden() for tb in self.w.toolbars))
+        self.w.show_start(False)
+        self.assertTrue(all(not tb.isHidden() for tb in self.w.toolbars))
+
+
+# ---- fuzz: loaders are trust boundaries, only ValueError may escape ----
+def mutants(data, rng, n=150):
+    """Truncations, random byte flips and pure noise derived from a valid sample."""
+    yield data
+    for _ in range(n):
+        yield data[:rng.randrange(len(data) + 1)]
+        b = bytearray(data)
+        for _ in range(rng.randint(1, 6)):
+            if b:
+                b[rng.randrange(len(b))] = rng.randrange(256)
+        yield bytes(b)
+        yield rng.randbytes(rng.randint(0, 300))
+
+
+class TestFuzz(unittest.TestCase):
+    def setUp(self):
+        self.rng = random.Random(1234)
+        self.d = tmp()
+
+    def valid_doc_bytes(self):
+        doc = Document(6, 3)
+        doc.add_layer('two')
+        doc.frames[0].grids[1].set(1, 1, ('x', 0xff0000, 0x00ff00))
+        p = os.path.join(self.d, 'v.astudio')
+        fileio.save_astudio(doc, p)
+        with open(p, 'rb') as f:
+            return f.read()
+
+    def test_load_astudio(self):
+        p = os.path.join(self.d, 'f.astudio')
+        valid = self.valid_doc_bytes()
+        raw = gzip.decompress(valid)
+        inputs = list(mutants(valid, self.rng))
+        inputs += [gzip.compress(m) for m in mutants(raw, self.rng)]  # valid gzip around damaged JSON
+        # shape-level damage: right JSON, wrong types / values
+        d = json.loads(raw)
+        for _ in range(100):
+            e = json.loads(raw)
+            node = e
+            while isinstance(node, (dict, list)) and node:
+                k = self.rng.choice(list(node) if isinstance(node, dict) else range(len(node)))
+                if isinstance(node[k], (dict, list)) and self.rng.random() < 0.7:
+                    node = node[k]
+                else:
+                    node[k] = self.rng.choice([None, -1, 10 ** 12, 'zz', [], {}, 1.5, True, [1, 2], 'x' * 50])
+                    break
+            inputs.append(gzip.compress(json.dumps(e).encode()))
+        inputs += [gzip.compress(b'[' * 100000), gzip.compress(b'{"a":' * 50000), b'', b'\x1f\x8b']
+        self.assertIsInstance(d, dict)
+        ok = 0
+        for data in inputs:
+            with open(p, 'wb') as f:
+                f.write(data)
+            try:
+                fileio.load_astudio(p)
+                ok += 1
+            except ValueError:
+                pass
+        self.assertGreater(ok, 0)  # the unmodified sample really loads
+        with self.assertRaises(ValueError):
+            fileio.load_astudio(os.path.join(self.d, 'missing.astudio'))
+
+    def test_import_txt_and_ansi(self):
+        txt = 'héllo\tworld\n\x00\x07\x1b[31mred\x1b[0m\r\nlast'.encode()
+        ans = b'\x1b[1;31mHi\x1b[0m\x1b[38;2;1;2;3mX\x1b[48;5;200mY\x1b[2J\x1b[5C\x1b[3;4H\x1b[K\nz\x1b[?25l'
+        for fn, sample in ((fileio.import_txt, txt), (fileio.import_ansi, ans)):
+            for data in mutants(sample, self.rng, 300):
+                try:
+                    g = fn(data)
+                    self.assertEqual(len(g.cells), g.w * g.h)
+                    self.assertTrue(all(c[0].isprintable() and len(c[0]) == 1 for c in g.cells))
+                except ValueError:
+                    pass
+        for data in (b'\x1b[' + b'9' * 5000 + b'C', b'\x1b[999999999;999999999H', b'\n' * 100000, b'\x1b[5000Cx', b'a' * 200000):
+            try:
+                fileio.import_ansi(data)
+                fileio.import_txt(data)
+            except ValueError:
+                pass
+
+    def test_load_image(self):
+        base = os.path.join(self.d, 'base')
+        samples = []
+        for fmt, ext in (('PNG', 'png'), ('GIF', 'gif'), ('JPEG', 'jpg'), ('BMP', 'bmp')):
+            p = f'{base}.{ext}'
+            Image.new('RGB', (20, 10), (200, 30, 90)).save(p, fmt)
+            with open(p, 'rb') as f:
+                samples.append(f.read())
+        p = os.path.join(self.d, 'fuzz.img')
+        loaded = 0
+        for sample in samples:
+            for data in mutants(sample, self.rng, 60):
+                with open(p, 'wb') as f:
+                    f.write(data)
+                try:
+                    img = convert.load_image(p)
+                    convert.image_to_grid(img, width=10)
+                    loaded += 1
+                except ValueError:
+                    pass
+        self.assertGreaterEqual(loaded, 4)
+        with self.assertRaises(ValueError):
+            convert.load_image(os.path.join(self.d, 'missing.png'))
+        with self.assertRaises(ValueError):
+            convert.load_image(self.d)
+
+    def test_parse_flf(self):
+        valid = 'flf2a$ 2 2 8 0 1\nc\n' + ''.join('x@\nx@@\n' for _ in range(95))
+        for data in mutants(valid.encode(), self.rng, 300):
+            try:
+                f = convert.parse_flf(data.decode('utf-8', 'replace'))
+                convert.render_figlet(f, 'Hello\nAB')
+            except ValueError:
+                pass
+        for head in ('flf2a$ 100000 2 8 0 1', 'flf2a$ 0 0 0 0 0', 'flf2a$ x y z 0 q', 'flf2a', 'flf2a$ 1 1 1 1 99999999', ''):
+            try:
+                convert.parse_flf(head + '\n' + 'x@@\n' * 200)
+            except ValueError:
+                pass
+
+
+if __name__ == '__main__':
+    unittest.main()

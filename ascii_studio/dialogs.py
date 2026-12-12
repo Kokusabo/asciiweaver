@@ -181,7 +181,7 @@ class TranscribeDialog(QDialog):
                          ('Braille 2×4', 'braille'), ('Edges (Sobel)', 'edges')):
             self.mode.addItem(label, m)
         self.width = QSpinBox()
-        self.width.setRange(4, 1000)
+        self.width.setRange(4, 500)  # braille at 1000 cols freezes the UI
         self.width.setValue(80)
         self.ramp = QComboBox()
         self.ramp.addItems(list(convert.RAMPS) + ['Custom'])
@@ -265,7 +265,13 @@ class TranscribeDialog(QDialog):
 
     def finish(self, kind):
         self.result_kind = kind
+        if kind == 'layer':
+            self.timer.stop()
+            self.refresh()  # the preview may be stale (debounced); paste exactly what it shows
         self.accept()
+
+    def preview_grid(self):
+        return self.view.grid
 
 
 class BannerDialog(QDialog):

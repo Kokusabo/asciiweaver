@@ -273,6 +273,8 @@ class Text(Tool):
                 self.caret = (self.caret[0] + 1, self.caret[1])
         else:
             return False
+        if self.caret:
+            self.caret = (max(0, min(ed.doc.w - 1, self.caret[0])), max(0, min(ed.doc.h - 1, self.caret[1])))
         return True
 
     def finish(self):

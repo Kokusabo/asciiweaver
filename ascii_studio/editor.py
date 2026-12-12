@@ -75,6 +75,7 @@ class Editor(QObject):
         self.recent = []
         self._snap = None
         self._snap_grid = None
+        self.hover = None       # last cell the mouse was over; where pastes land
         self.finishers = []     # callables that close pending tool sessions (text caret)
 
     # ---- access ----
@@ -429,6 +430,11 @@ class Editor(QObject):
             self.end('Delete')
         self.stateChanged.emit()
 
+    def anchor(self):
+        """Where new floating content lands: selection corner, else the hovered cell, else the origin."""
+        x, y = (self.selection or self.hover or (0, 0))[:2]
+        return max(0, min(self.doc.w - 1, x)), max(0, min(self.doc.h - 1, y))
+
     def paste(self, text=None):
         if text is not None:
             lines = text.expandtabs(8).split('\n')[:1000]
@@ -441,8 +447,7 @@ class Editor(QObject):
         else:
             data = self.clipboard
         if data:
-            x, y = (self.selection or (0, 0))[:2]
-            self.float_cells(*data, x, y, 'Paste')
+            self.float_cells(*data, *self.anchor(), 'Paste')
 
     def flip(self, horizontal):
         if self.floating:
@@ -459,7 +464,10 @@ class Editor(QObject):
         self.end('Flip ' + ('Horizontal' if horizontal else 'Vertical'))
 
     def fill_selection(self):
-        x, y, w, h = self.sel_rect()
+        if not self.selection:
+            self.message.emit('No selection')
+            return
+        x, y, w, h = self.selection
         for yy in range(y, y + h):
             for xx in range(x, x + w):
                 self.put(xx, yy)

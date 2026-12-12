@@ -5,7 +5,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDockWidget, QDoubleSpinBox, QFormLayout,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
 from . import draw, particles
@@ -39,21 +39,6 @@ def row(*widgets):
         lay.addWidget(x)
     lay.addStretch()
     return w
-
-
-class ToolsPanel(QWidget):
-    def __init__(self, actions):
-        super().__init__()
-        lay = QGridLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(2)
-        for i, a in enumerate(actions):
-            b = QToolButton()
-            b.setDefaultAction(a)
-            b.setToolButtonStyle(Qt.ToolButtonTextOnly)
-            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            lay.addWidget(b, i // 2, i % 2)
-        lay.setRowStretch(len(actions) // 2 + 1, 1)
 
 
 # option key -> tools it applies to
@@ -310,7 +295,7 @@ class LayersPanel(QWidget):
         self.tree.setColumnWidth(1, 40)
         self.tree.itemClicked.connect(self.item_clicked)
         self.tree.currentItemChanged.connect(lambda it, _: it and ed.set_layer(it.data(2, Qt.UserRole)))
-        self.tree.itemDoubleClicked.connect(lambda it, col: self.rename())
+        self.tree.itemDoubleClicked.connect(lambda it, col: col == 2 and self.rename())
         lay.addWidget(self.tree, 1)
         lay.addWidget(row(button('+', ed.add_layer, 'Add layer'), button('Dup', ed.duplicate_layer, 'Duplicate layer'),
                           button('Del', ed.delete_layer, 'Delete layer'), button('Merge↓', ed.merge_down, 'Merge down'),

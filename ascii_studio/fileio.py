@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import zlib
 
 from .model import EMPTY, ANSI16, XTERM256, Document, Frame, Grid, Layer, composite, nearest, rgb
 
@@ -116,7 +117,7 @@ def load_astudio(path):
     try:
         with gzip.open(path, 'rb') as f:
             raw = f.read(MAX_BYTES + 1)
-    except (OSError, EOFError) as e:
+    except (OSError, EOFError, zlib.error) as e:  # a damaged deflate stream raises zlib.error, not OSError
         raise ValueError(f'not a valid ASCII Studio file ({e})') from None
     _check(len(raw) <= MAX_BYTES, 'file too large')
     try:

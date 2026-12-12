@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QScrollArea, QWidget
 
 from PIL import Image
 
+from . import draw, theme
 from .model import Grid, composite, is_opaque
 
 # Quadrant bits: 1 upper-left, 2 upper-right, 4 lower-left, 8 lower-right.
@@ -12,6 +13,7 @@ QUADS = {'▘': 1, '▝': 2, '▖': 4, '▗': 8, '▀': 3, '▄': 12, '▌': 5, 
          '▛': 7, '▜': 11, '▙': 13, '▟': 14, '█': 15}
 SHADES = {'░': 0.25, '▒': 0.5, '▓': 0.75}
 DEFAULT_FONT = 'DejaVu Sans Mono'
+BRUSH_TOOLS = ('pencil', 'eraser', 'spray', 'shade')
 
 
 def qcolor(c, default):
@@ -95,7 +97,6 @@ class GridView(QWidget):
         self.grid = None
         self.font_ = make_font(DEFAULT_FONT, px)
         self.cw, self.chh = cell_size(self.font_)
-        self.ink, self.paper = QColor('#d0d0d0'), QColor('#1b1d21')
 
     def set_grid(self, grid):
         self.grid = grid
@@ -104,10 +105,10 @@ class GridView(QWidget):
 
     def paintEvent(self, ev):
         p = QPainter(self)
-        p.fillRect(self.rect(), self.paper)
+        p.fillRect(self.rect(), QColor(theme.CURRENT['paper']))
         if self.grid:
             p.setFont(self.font_)
-            paint_grid(p, self.grid, self.cw, self.chh, self.ink)
+            paint_grid(p, self.grid, self.cw, self.chh, QColor(theme.CURRENT['ink']))
 
 
 class CanvasWidget(QWidget):
@@ -130,6 +131,8 @@ class CanvasWidget(QWidget):
         self.space = False
         self.pan_from = None
         self.last_cell = None
+        self.hover_cell = None
+        self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAttribute(Qt.WA_OpaquePaintEvent)
@@ -213,6 +216,14 @@ class CanvasWidget(QWidget):
             else:
                 h = 1 if e.shape == 'line' else e.h
                 p.drawRect(QRectF(e.x * cw, e.y * chh, e.w * cw, h * chh))
+        if self.hover_cell and not self.pan_from:
+            hx, hy = self.hover_cell
+            o = ed.opts
+            pts = draw.brush(hx, hy, o['size'], o['round']) if getattr(self.tool, 'name', '') in BRUSH_TOOLS else [(hx, hy)]
+            p.setPen(QPen(QColor(255, 255, 255, 140), 1))
+            for x, y in pts:
+                if 0 <= x < doc.w and 0 <= y < doc.h:
+                    p.drawRect(x * cw, y * chh, cw - 1, chh - 1)
         caret = getattr(self.tool, 'caret', None)
         if caret:
             p.fillRect(caret[0] * cw, caret[1] * chh + chh - 3, cw, 3, QColor('#ffb000'))
@@ -263,7 +274,9 @@ class CanvasWidget(QWidget):
 
     def mouseMoveEvent(self, ev):
         x, y = self.cell_at(ev.position())
+        self.hover_cell = self.ed.hover = (x, y)
         self.hovered.emit(x, y)
+        self.update()
         if self.pan_from is not None and self.scroll:
             gp = ev.globalPosition().toPoint()
             d = gp - self.pan_from
@@ -285,6 +298,10 @@ class CanvasWidget(QWidget):
             x, y = self.cell_at(ev.position())
             self.tool.release(x, y, ev.modifiers())
             self.update()
+
+    def leaveEvent(self, ev):
+        self.hover_cell = None
+        self.update()
 
     def wheelEvent(self, ev):
         if ev.modifiers() & Qt.ControlModifier:
@@ -325,7 +342,7 @@ class CanvasWidget(QWidget):
     def keyReleaseEvent(self, ev):
         if ev.key() == Qt.Key_Space and not ev.isAutoRepeat():
             self.space = False
-            self.unsetCursor()
+            self.setCursor(Qt.CrossCursor)
         else:
             super().keyReleaseEvent(ev)
 

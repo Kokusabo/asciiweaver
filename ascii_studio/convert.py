@@ -157,7 +157,8 @@ def gif_to_frames(img, **opts):
         frames.append((dur, image_to_grid(fr.copy(), **opts)))
     if not frames:
         raise ValueError('image has no frames')
-    return frames
+    w, h = frames[0][1].w, frames[0][1].h  # the document needs one size; pad or crop odd frames to frame 0
+    return [(d, g if (g.w, g.h) == (w, h) else g.resized(w, h)) for d, g in frames]
 
 
 # ---- banners: original 5x7 bitmap font ----
