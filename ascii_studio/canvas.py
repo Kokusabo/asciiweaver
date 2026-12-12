@@ -1,7 +1,7 @@
 """Grid rendering (shared by canvas, thumbnails, previews and PNG/GIF export) and the canvas widget."""
-from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
-from PySide6.QtWidgets import QScrollArea, QWidget
+from PySide6.QtWidgets import QGridLayout, QScrollArea, QWidget
 
 from PIL import Image
 
@@ -114,6 +114,7 @@ class GridView(QWidget):
 class CanvasWidget(QWidget):
     hovered = Signal(int, int)
     zoomChanged = Signal(float)
+    viewChanged = Signal()  # scrolled, moved or resized: rulers and the navigator follow
 
     def __init__(self, editor, parent=None):
         super().__init__(parent)
@@ -133,6 +134,7 @@ class CanvasWidget(QWidget):
         self.pan_from = None
         self.last_cell = None
         self.hover_cell = None
+        self.guide_drag = None  # (guides without the dragged one, axis, pos) while a ruler drags a guide
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -169,6 +171,29 @@ class CanvasWidget(QWidget):
     def cell_at(self, pos):
         return int(pos.x() // self.cw), int(pos.y() // self.chh)
 
+    def tool_cell(self, pos):
+        """Cell for a tool; tools with `subcell` get half-cell rows (2 * row + half)."""
+        x, y = self.cell_at(pos)
+        if getattr(self.tool, 'subcell', False):
+            return x, 2 * y + int(pos.y() % self.chh * 2 // self.chh)
+        return x, y
+
+    def shown_guides(self):
+        if not self.guide_drag:
+            return self.ed.doc.guides
+        base, axis, pos = self.guide_drag
+        return base + [{'axis': axis, 'pos': pos}]
+
+    def zoom_fit(self):
+        vp = self.scroll.viewport()
+        for _ in range(5):  # font pixel sizes are integers, so converge on the fit
+            self.set_zoom(self.zoom * min(vp.width() / self.width(), vp.height() / self.height()) * 0.98)
+        while (self.width() > vp.width() or self.height() > vp.height()) and self.zoom > 0.25:
+            self.set_zoom(self.zoom * 0.95)
+
+    def moveEvent(self, ev):
+        self.viewChanged.emit()
+
     # ---- painting ----
     def paintEvent(self, ev):
         ed = self.ed
@@ -194,8 +219,21 @@ class CanvasWidget(QWidget):
         for cells in (getattr(self.tool, 'preview', None), self.particle_cells):
             if cells:
                 self._paint_dict(p, cells)
-        if ed.selection:
+        if ed.selection and ed.sel_mask is None:
             self._dashed(p, *ed.selection, QColor('#ffffff'))
+        elif ed.selection:
+            self._outline(p, ed.sel_mask, cols, rows)
+        if self.hover_cell and not self.pan_from:  # faint crosshair along the hovered row and column
+            hx, hy = self.hover_cell
+            if 0 <= hx < doc.w and 0 <= hy < doc.h:
+                p.fillRect(0, hy * chh, doc.w * cw, chh, QColor(255, 255, 255, 14))
+                p.fillRect(hx * cw, 0, cw, doc.h * chh, QColor(255, 255, 255, 14))
+        p.setPen(QPen(QColor(0, 200, 255, 200), 1))
+        for g in self.shown_guides():
+            if g['axis'] == 'v':
+                p.drawLine(int((g['pos'] + 0.5) * cw), 0, int((g['pos'] + 0.5) * cw), doc.h * chh)
+            else:
+                p.drawLine(0, int((g['pos'] + 0.5) * chh), doc.w * cw, int((g['pos'] + 0.5) * chh))
         if self.show_grid:
             p.setPen(QColor(128, 128, 128, 60))
             n = self.grid_step
@@ -240,6 +278,20 @@ class CanvasWidget(QWidget):
                 p.setPen(qcolor(fg, self.ink))
                 p.drawText(QPointF(x * cw, y * chh + asc), ch)
 
+    def _outline(self, p, mask, cols, rows):
+        """Tint a mask selection and draw its boundary."""
+        W, cw, chh = self.ed.doc.w, self.cw, self.chh
+        p.setPen(QPen(QColor('#ffffff'), 1, Qt.DashLine))
+        for i in mask:
+            x, y = i % W, i // W
+            if x not in cols or y not in rows:
+                continue
+            p.fillRect(x * cw, y * chh, cw, chh, QColor(255, 255, 255, 40))
+            for (dx, dy), (ax, ay, bx, by) in (((-1, 0), (0, 0, 0, 1)), ((1, 0), (1, 0, 1, 1)), ((0, -1), (0, 0, 1, 0)), ((0, 1), (0, 1, 1, 1))):
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < W and ny * W + nx in mask):
+                    p.drawLine((x + ax) * cw, (y + ay) * chh, (x + bx) * cw, (y + by) * chh)
+
     def _dashed(self, p, x, y, w, h, col):
         p.setPen(QPen(col, 1, Qt.DashLine))
         p.setBrush(Qt.NoBrush)
@@ -263,10 +315,10 @@ class CanvasWidget(QWidget):
             return
         if ev.button() != Qt.LeftButton or not self.tool:
             return
-        x, y = self.cell_at(ev.position())
-        if ev.modifiers() & Qt.AltModifier:
-            self.ed.pick(x, y)
+        if ev.modifiers() & Qt.AltModifier and self.tool.name not in ('select', 'wand'):  # there Alt subtracts
+            self.ed.pick(*self.cell_at(ev.position()))
             return
+        x, y = self.tool_cell(ev.position())
         if self.ed.floating and self.tool.name != 'select':
             self.ed.commit_floating()  # painting tools must not merge into the floating paste's stroke
         self.pressed = True
@@ -286,9 +338,10 @@ class CanvasWidget(QWidget):
             self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().value() - d.x())
             self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().value() - d.y())
             return
-        if self.pressed and (x, y) != self.last_cell:
-            self.last_cell = (x, y)
-            self.tool.move(x, y, ev.modifiers())
+        tc = self.tool_cell(ev.position())
+        if self.pressed and tc != self.last_cell:
+            self.last_cell = tc
+            self.tool.move(*tc, ev.modifiers())
             self.update()
 
     def mouseReleaseEvent(self, ev):
@@ -297,8 +350,7 @@ class CanvasWidget(QWidget):
             return
         if self.pressed and ev.button() == Qt.LeftButton:
             self.pressed = False
-            x, y = self.cell_at(ev.position())
-            self.tool.release(x, y, ev.modifiers())
+            self.tool.release(*self.tool_cell(ev.position()), ev.modifiers())
             self.update()
 
     def leaveEvent(self, ev):
@@ -355,7 +407,117 @@ def make_scroll(canvas):
     sa.setAlignment(Qt.AlignCenter)
     sa.setFocusPolicy(Qt.NoFocus)
     canvas.scroll = sa
+    for bar in (sa.horizontalScrollBar(), sa.verticalScrollBar()):
+        bar.valueChanged.connect(canvas.viewChanged)
+        bar.rangeChanged.connect(canvas.viewChanged)
     return sa
+
+
+class Ruler(QWidget):
+    """Cell numbers along one canvas edge. Dragging from it makes a guide; dragging a guide off the canvas deletes it."""
+    T = 18
+
+    def __init__(self, canvas, horizontal):
+        super().__init__()
+        self.c, self.horiz = canvas, horizontal
+        self.setFixedHeight(self.T) if horizontal else self.setFixedWidth(self.T)
+        self.setMouseTracking(True)
+        self.drag = None
+        for sig in (canvas.viewChanged, canvas.zoomChanged, canvas.hovered, canvas.ed.structureChanged):
+            sig.connect(lambda *_: self.update())
+
+    def origin(self):
+        p = self.mapFromGlobal(self.c.mapToGlobal(QPoint(0, 0)))
+        return p.x() if self.horiz else p.y()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        ink = QColor(theme.CURRENT['ink'])
+        p.fillRect(self.rect(), QColor(theme.CURRENT['paper']).darker(115))
+        c, d = self.c, self.c.ed.doc
+        step, n, length = (c.cw, d.w, self.width()) if self.horiz else (c.chh, d.h, self.height())
+        o = self.origin()
+        label = 10 * max(1, -(-34 // (10 * step)))  # skip labels that would collide
+        p.setFont(make_font(DEFAULT_FONT, 9))
+        p.setPen(ink)
+        for i in range(max(0, -o // step), min(n, (length - o) // step + 1)):
+            a = o + i * step
+            if i % 5 == 0 and step * 5 >= 4:
+                tall = i % 10 == 0
+                if self.horiz:
+                    p.drawLine(a, self.T - (9 if tall else 4), a, self.T)
+                else:
+                    p.drawLine(self.T - (9 if tall else 4), a, self.T, a)
+            if i % label == 0:
+                if self.horiz:
+                    p.drawText(a + 2, 0, 40, self.T - 7, Qt.AlignLeft | Qt.AlignTop, str(i))
+                else:
+                    p.drawText(0, a + 1, self.T - 3, 12, Qt.AlignRight | Qt.AlignTop, str(i))
+        p.setPen(QPen(QColor(0, 200, 255), 2))
+        for g in c.shown_guides():  # markers for the guides this ruler can grab
+            if (g['axis'] == 'v') == self.horiz:
+                a = o + int((g['pos'] + 0.5) * step)
+                p.drawLine(a, 0, a, self.T) if self.horiz else p.drawLine(0, a, self.T, a)
+        if c.hover_cell:
+            p.setPen(QPen(QColor('#ffb000'), 1))
+            a = o + int(((c.hover_cell[0] if self.horiz else c.hover_cell[1]) + 0.5) * step)
+            p.drawLine(a, 0, a, self.T) if self.horiz else p.drawLine(0, a, self.T, a)
+
+    def cell(self, ev):
+        q = self.c.mapFromGlobal(ev.globalPosition().toPoint())
+        return self.c.cell_at(q)
+
+    def mousePressEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        cx, cy = self.cell(ev)
+        pos = cx if self.horiz else cy
+        guides = self.c.ed.doc.guides
+        old = next((g for g in guides if (g['axis'] == 'v') == self.horiz and g['pos'] == pos), None)
+        axis = old['axis'] if old else 'h' if self.horiz else 'v'
+        self.drag = ([g for g in guides if g is not old], axis, pos, bool(old))
+        self.mouseMoveEvent(ev)
+
+    def mouseMoveEvent(self, ev):
+        if not self.drag:
+            return
+        base, axis, _, moved = self.drag
+        cx, cy = self.cell(ev)
+        self.drag = (base, axis, cx if axis == 'v' else cy, moved)
+        self.c.guide_drag = self.drag[:3]
+        self.c.update()
+        self.c.viewChanged.emit()
+
+    def mouseReleaseEvent(self, ev):
+        if not self.drag:
+            return
+        base, axis, pos, moved = self.drag
+        self.drag, self.c.guide_drag = None, None
+        ed = self.c.ed
+        new = list(base)
+        if 0 <= pos < (ed.doc.w if axis == 'v' else ed.doc.h) and {'axis': axis, 'pos': pos} not in base and len(base) < 1000:
+            new.append({'axis': axis, 'pos': pos})
+        if new != ed.doc.guides:
+            ed.set_guides(new, 'Move Guide' if moved and len(new) == len(ed.doc.guides) else 'Delete Guide' if len(new) < len(ed.doc.guides) else 'Add Guide')
+        self.c.update()
+        self.c.viewChanged.emit()
+
+
+def with_rulers(canvas, sa):
+    """The scroll area framed by a top and a left ruler."""
+    box = QWidget()
+    g = QGridLayout(box)
+    g.setContentsMargins(0, 0, 0, 0)
+    g.setSpacing(0)
+    box.rulers = [Ruler(canvas, True), Ruler(canvas, False)]
+    corner = QWidget()
+    corner.setFixedSize(Ruler.T, Ruler.T)
+    g.addWidget(corner, 0, 0)
+    g.addWidget(box.rulers[0], 0, 1)
+    g.addWidget(box.rulers[1], 1, 0)
+    g.addWidget(sa, 1, 1)
+    box.corner = corner
+    return box
 
 
 def export_png(grid, path, family, px, ink, paper=None):

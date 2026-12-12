@@ -1,0 +1,7 @@
+project/
+├── src/
+│   ├── main.py
+│   └── util.py
+├── docs/
+│   └── guide.md
+└── README

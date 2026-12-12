@@ -15,6 +15,7 @@ _TMP = tempfile.mkdtemp(prefix='ascii-studio-feat-')
 atexit.register(shutil.rmtree, _TMP, True)
 os.environ['XDG_CONFIG_HOME'] = os.path.join(_TMP, 'config')
 os.environ['XDG_STATE_HOME'] = os.path.join(_TMP, 'state')
+os.environ['XDG_DATA_HOME'] = os.path.join(_TMP, 'data')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from PIL import Image
@@ -1046,6 +1047,367 @@ class TestFuzz(unittest.TestCase):
                 convert.parse_flf(head + '\n' + 'x@@\n' * 200)
             except ValueError:
                 pass
+
+
+class TestB3(Base):
+    ALT = Qt.AltModifier
+
+    def xs(self, cells):
+        for x, y in cells:
+            self.put(x, y, 'x')
+
+    def test_wand_and_mask_selection(self):
+        ed = self.ed
+        self.xs([(2, 2), (3, 2), (2, 3), (8, 8)])
+        ed.opts.update(match='char', contiguous=True)
+        self.drag('wand', (2, 2))
+        self.assertEqual(ed.selection, (2, 2, 2, 2))
+        self.assertEqual(ed.sel_mask, {2 * 80 + 2, 2 * 80 + 3, 3 * 80 + 2})  # not the (3, 3) corner, not (8, 8)
+        self.drag('wand', (8, 8), mods=SHIFT)
+        self.assertEqual(len(ed.sel_mask), 4)
+        self.assertEqual(ed.selection, (2, 2, 7, 7))
+        self.drag('wand', (3, 2), mods=self.ALT)       # Alt subtracts; it does not pick a color
+        self.assertEqual(ed.sel_cells(), {8 * 80 + 8})
+        self.assertEqual(ed.selection, (8, 8, 1, 1))
+        self.drag('select', (2, 2), (3, 3), mods=SHIFT)  # rectangle added
+        self.assertEqual(len(ed.sel_mask), 5)
+        self.drag('select', (2, 2), (3, 2), mods=self.ALT)
+        self.assertEqual(len(ed.sel_mask), 3)
+        self.drag('wand', (2, 3), mods=self.ALT)       # the whole x blob goes, (3, 3) and (8, 8) stay
+        self.assertEqual(ed.sel_cells(), {3 * 80 + 3, 8 * 80 + 8})
+        ed.set_selection(None)
+        self.assertIsNone(ed.sel_mask)
+        ed.opts.update(match='both', contiguous=True)
+
+    def test_mask_respected_by_lift_copy_delete_fill(self):
+        ed = self.ed
+        self.xs([(2, 2), (3, 2), (2, 3)])
+        self.put(3, 3, 'y')
+        ed.opts.update(match='char', contiguous=True)
+        self.drag('wand', (2, 2))
+        ed.select_cells({2 * 80 + 2, 2 * 80 + 3, 3 * 80 + 2, 3 * 80 + 3} - {3 * 80 + 3})
+        w, h, cells = ed.selected_cells()
+        self.assertEqual((w, h, ''.join(c[0] for c in cells)), (2, 2, 'xxx '))
+        ed.copy()
+        self.assertEqual(ed.clipboard[2][3], EMPTY)
+        ed.fill_selection()                            # only the mask cells
+        self.assertEqual((self.ch(3, 3), self.ch(2, 2)), ('y', '#'))
+        ed.undo.undo()
+        ed.lift_selection()                            # leaves the unselected cell
+        self.assertEqual((self.ch(3, 3), self.ch(2, 2)), ('y', ' '))
+        self.assertEqual(sum(c != EMPTY for c in ed.floating['cells']), 3)
+        ed.commit_floating()
+        ed.set_selection(None)
+        ed.select_cells({2 * 80 + 2, 3 * 80 + 3})
+        ed.delete()
+        self.assertEqual((self.ch(2, 2), self.ch(3, 3), self.ch(3, 2)), (' ', ' ', 'x'))
+        ed.undo.undo()
+        self.assertEqual((self.ch(2, 2), self.ch(3, 3)), ('x', 'y'))
+        ed.opts.update(match='both')
+
+    def test_select_same_and_global_wand(self):
+        ed = self.ed
+        self.put(1, 1, 'a', fg=5)
+        self.put(9, 9, 'a', fg=6)
+        self.put(5, 5, 'b', fg=5)
+        ed.hover = (1, 1)
+        self.w.by_name['Select Same Char'].trigger()
+        self.assertEqual(ed.sel_cells(), {80 + 1, 9 * 80 + 9})
+        self.w.by_name['Select Same Color'].trigger()
+        self.assertEqual(ed.sel_cells(), {80 + 1, 5 * 80 + 5})
+        ed.set_selection(None)
+        ed.opts.update(match='char', contiguous=False)
+        self.drag('wand', (9, 9))
+        self.assertEqual(len(ed.sel_mask), 2)
+        ed.opts.update(match='both', contiguous=True)
+
+    def test_rotate_and_scale_floating(self):
+        ed = self.ed
+        for x in (2, 3, 4):
+            self.put(x, 5, '─')
+        ed.set_selection((2, 5, 3, 1))
+        self.w.by_name['Rotate 90° CW'].trigger()
+        f = ed.floating
+        self.assertEqual((f['w'], f['h'], [c[0] for c in f['cells']]), (1, 3, ['│'] * 3))
+        self.assertEqual((f['x'], f['y']), (3, 4))      # rotated about its centre
+        self.w.by_name['Rotate 90° CCW'].trigger()
+        self.assertEqual((f['w'], f['h'], f['cells'][0][0]), (3, 1, '─'))
+        with mock.patch.object(window.QInputDialog, 'getInt', return_value=(200, True)):
+            self.w.by_name['Scale…'].trigger()
+        self.assertEqual((f['w'], f['h']), (6, 2))
+        ed.scale(1000)                                  # clamped to 400%
+        self.assertEqual(f['w'], 24)
+        ed.commit_floating()
+        self.assertEqual(self.ch(2, 5), '─')
+        ed.undo.undo()
+        self.assertEqual(self.row(5, 2, 5), '───')
+        ed.set_selection(None)
+        ed.rotate(True)                                 # nothing selected: a message, not a crash
+        self.assertIsNone(ed.floating)
+
+    def test_selection_as_brush(self):
+        ed = self.ed
+        self.put(0, 0, 'a')
+        self.put(2, 0, 'b', fg=3)
+        ed.set_selection((0, 0, 3, 1))
+        self.w.by_name['Use Selection as Brush'].trigger()
+        self.assertEqual(ed.brush_cells[:2], (3, 1))
+        self.put(10, 5, 'q')
+        self.drag('pencil', (10, 5))
+        self.assertEqual(self.row(5, 9, 12), 'aqb')  # the centre cell is transparent: 'q' stays
+        self.assertEqual(ed.grid().get(11, 5), ('b', 3, None))
+        self.w.by_name['Clear Brush'].trigger()
+        self.drag('pencil', (20, 5))
+        self.assertEqual(self.row(5, 19, 22), ' # '.replace(' ', ' ')[:0] + ' #' + ' ')
+
+    def test_stamps_dock(self):
+        ed = self.ed
+        panel = self.w.docks['stamps'].widget()
+        names = [s['name'] for s in panel.items]
+        self.assertIn('Window', names)
+        s = panel.items[names.index('Table')]
+        panel.show_preview(names.index('Table'))
+        self.assertEqual(panel.view.grid.w, s['w'])
+        panel.click(panel.list.item(names.index('Table')))
+        self.assertEqual((ed.floating['w'], ed.floating['h']), (s['w'], s['h']))
+        self.assertEqual(ed.tool.name, 'select')
+        ed.cancel_floating()
+        self.put(1, 1, 'z')
+        ed.set_selection((1, 1, 1, 1))
+        with mock.patch.object(QInputDialog, 'getText', return_value=('dot', True)):
+            self.w.by_name['Save Selection as Stamp…'].trigger()
+        mine = [i for i, t in enumerate(panel.items) if t['user']]
+        self.assertEqual([panel.items[i]['name'] for i in mine], ['dot'])
+        self.assertTrue(os.path.exists(os.path.join(os.environ['XDG_DATA_HOME'], 'ascii-studio', 'stamps', 'dot.json')))
+        panel.list.setCurrentRow(mine[0])
+        panel.delete()
+        self.assertFalse(any(t['user'] for t in panel.items))
+        panel.list.setCurrentRow(0)
+        panel.delete()                                  # built-ins are never deleted
+        self.assertIn('Window', [t['name'] for t in panel.items])
+
+    def test_pixel_pencil(self):
+        ed, c = self.ed, self.c
+        self.w.set_tool('pixel')
+        cx = 3 * c.cw + c.cw // 2
+        top, bot = QPoint(cx, 2 * c.chh + 1), QPoint(cx, 2 * c.chh + c.chh - 1)
+        ed.fg = 0xff0000
+        n = ed.undo.count()
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, top)
+        self.assertEqual(ed.grid().get(3, 2), ('▀', 0xff0000, None))
+        ed.fg = 0x00ff00
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, bot)
+        self.assertEqual(ed.grid().get(3, 2), ('▀', 0xff0000, 0x00ff00))
+        ed.fg = None                                    # default color erases a half
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, top)
+        self.assertEqual(ed.grid().get(3, 2), ('▄', 0x00ff00, None))
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, bot)
+        self.assertEqual(ed.grid().get(3, 2), EMPTY)
+        self.assertEqual(ed.undo.count(), n + 4)
+        self.put(6, 2, 'x', fg=5, bg=7)                 # a non-block cell starts from its own colors
+        ed.fg = 0x0000ff
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(6 * c.cw + 2, 2 * c.chh + 1))
+        self.assertEqual(ed.grid().get(6, 2), ('▀', 0x0000ff, 7))
+        self.put(8, 2, '█', fg=9)
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(8 * c.cw + 2, 2 * c.chh + c.chh - 1))
+        ed.fg = 4
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(8 * c.cw + 2, 2 * c.chh + c.chh - 1))
+        self.assertEqual(ed.grid().get(8, 2), ('▀', 9, 4))
+        # a drag across half-cell rows paints a connected stroke in one undo step
+        n = ed.undo.count()
+        QTest.mousePress(c, Qt.LeftButton, Qt.NoModifier, QPoint(cx, 10 * c.chh + 1))
+        QTest.mouseMove(c, QPoint(cx, 14 * c.chh + 1))
+        QTest.mouseRelease(c, Qt.LeftButton, Qt.NoModifier, QPoint(cx, 14 * c.chh + 1))
+        self.assertEqual(ed.undo.count(), n + 1)
+        self.assertTrue(all(ed.grid().get(3, y)[0] != ' ' for y in range(10, 15)))
+
+    def test_gradient_dither_and_pattern_fills(self):
+        ed = self.ed
+        o = ed.opts
+        ed.fg, ed.bg, ed.ch = 0xff0000, 0x0000ff, '#'
+        ed.set_selection((0, 0, 10, 1))
+        o['fill_mode'] = 'gradient'
+        n = ed.undo.count()
+        self.drag('fill', (0, 0), (9, 0))
+        cols = [ed.grid().get(x, 0)[1] for x in range(10)]
+        self.assertEqual((cols[0], cols[9]), (0xff0000, 0x0000ff))
+        self.assertTrue(all(a != b for a, b in zip(cols, cols[1:])))
+        self.assertEqual(ed.undo.count(), n + 1)
+        ed.undo.undo()
+        self.assertEqual(self.row(0, 0, 10), ' ' * 10)
+        self.drag('fill', (4, 0))                       # a click sweeps left to right
+        self.assertEqual(ed.grid().get(0, 0)[1], 0xff0000)
+        ed.undo.undo()
+        o['fill_mode'] = 'dither'
+        o['dither_ramp'] = ' .:#'
+        ed.set_selection((0, 0, 8, 4))
+        self.drag('fill', (0, 0), (7, 0))
+        self.assertEqual(self.row(0, 0, 8)[0] + self.row(0, 0, 8)[-1], ' #')
+        self.assertTrue(set(self.row(1, 0, 8)) <= set(' .:#'))
+        ed.undo.undo()
+        o['dither_ramp'] = ''
+        self.drag('fill', (0, 0), (7, 0))
+        cells = [ed.grid().get(x, y) for x in range(8) for y in range(4)]
+        self.assertTrue(all(c[0] == '█' and c[1] in (0xff0000, 0x0000ff) for c in cells))
+        self.assertEqual({c[1] for c in cells}, {0xff0000, 0x0000ff})
+        ed.undo.undo()
+        ed.set_selection(None)                          # no selection: the flood region
+        o.update(match='char', contiguous=True, fill_mode='gradient')
+        self.xs([(2, 2), (3, 2), (4, 2)])
+        self.drag('fill', (2, 2), (4, 2))
+        self.assertEqual(ed.grid().get(4, 2)[1], 0x0000ff)
+        self.assertEqual(self.ch(5, 2), ' ')
+        o.update(match='both', fill_mode='solid')
+        ed.undo.undo()
+        ed.undo.undo()
+        # pattern fill tiles the clipboard from the selection's corner
+        ed.clipboard = (2, 1, [('a', None, None), ('b', None, None)])
+        ed.set_selection((1, 1, 5, 2))
+        self.w.by_name['Pattern Fill'].trigger()
+        self.assertEqual((self.row(1, 1, 6), self.row(2, 1, 6)), ('ababa', 'ababa'))
+        ed.undo.undo()
+        self.assertEqual(self.row(1, 1, 6), '     ')
+
+    def test_replace(self):
+        ed = self.ed
+        ed.add_layer()
+        ed.add_frame(True)
+        for fi in range(2):
+            for li in range(2):
+                ed.doc.frames[fi].grids[li].set(1, 1, ('a', 5, None))
+                ed.doc.frames[fi].grids[li].set(2, 1, ('a', 6, None))
+        ed.frame, ed.layer = 0, 1
+        n = ed.undo.count()
+        self.assertEqual(ed.replace(('a', 5, ...), ('b', ..., 9)), 1)
+        self.assertEqual(ed.doc.frames[0].grids[1].get(1, 1), ('b', 5, 9))
+        self.assertEqual(ed.doc.frames[0].grids[0].get(1, 1), ('a', 5, None))
+        self.assertEqual(ed.undo.count(), n + 1)
+        ed.undo.undo()
+        self.assertEqual(ed.doc.frames[0].grids[1].get(1, 1), ('a', 5, None))
+        self.assertEqual(ed.replace(('a', ..., ...), ('c', ..., ...), 'layers'), 4)  # both layers, this frame
+        self.assertEqual(ed.doc.frames[1].grids[1].get(1, 1)[0], 'a')
+        ed.undo.undo()
+        ed.doc.layers[0].locked = True
+        self.assertEqual(ed.replace(('a', ..., ...), (..., None, ...), 'frames'), 4)  # locked layers are skipped
+        self.assertEqual(ed.doc.frames[1].grids[1].get(1, 1), ('a', None, None))
+        self.assertEqual(ed.doc.frames[1].grids[0].get(1, 1), ('a', 5, None))
+        ed.undo.undo()
+        self.assertEqual(ed.doc.frames[1].grids[1].get(1, 1), ('a', 5, None))
+        self.assertEqual(ed.replace(('q', ..., ...), ('r', ..., ...)), 0)
+
+    def test_replace_dialog(self):
+        dlg = window.ReplaceDialog(self.w, 'a')
+        dlg.r[0].setText('z')
+        dlg.f[2].setText('none')
+        dlg.r[1].setText('#ff8000')
+        dlg.scope.setCurrentIndex(2)
+        self.assertEqual(dlg.values(), (('a', ..., None), ('z', 0xff8000, ...), 'frames'))
+        dlg.f[1].setText('red')
+        dlg.accept()
+        self.assertEqual(dlg.result(), 0)
+        self.assertIn('bad color', dlg.err.text())
+        self.put(4, 4, 'a')
+        self.ed.hover = (4, 4)
+
+        def run(d):
+            d.r[0].setText('m')
+            return 1
+        with mock.patch.object(window.ReplaceDialog, 'exec', run):
+            self.w.by_name['Replace…'].trigger()
+        self.assertEqual(self.ch(4, 4), 'm')
+
+    def test_guides_rulers_and_snap(self):
+        ed, c = self.ed, self.c
+        top, left = self.w.rulers_box.rulers
+        self.assertTrue(top.isVisible() and left.isVisible())
+
+        def on(ruler, x, y):  # ruler-local point over canvas cell (x, y)
+            return ruler.mapFromGlobal(c.mapToGlobal(self.pt(x, y)))
+
+        # drag from the top ruler into the canvas: a horizontal guide at row 7
+        p = on(top, 5, 0)
+        p.setY(8)
+        QTest.mousePress(top, Qt.LeftButton, Qt.NoModifier, p)
+        QTest.mouseMove(top, on(top, 5, 7))
+        self.assertEqual(c.shown_guides(), [{'axis': 'h', 'pos': 7}])   # live while dragging
+        self.assertEqual(ed.doc.guides, [])
+        QTest.mouseRelease(top, Qt.LeftButton, Qt.NoModifier, on(top, 5, 7))
+        self.assertEqual(ed.doc.guides, [{'axis': 'h', 'pos': 7}])
+        # left ruler: a vertical guide at column 10
+        p = on(left, 0, 3)
+        p.setX(8)
+        QTest.mousePress(left, Qt.LeftButton, Qt.NoModifier, p)
+        QTest.mouseMove(left, on(left, 10, 3))
+        QTest.mouseRelease(left, Qt.LeftButton, Qt.NoModifier, on(left, 10, 3))
+        self.assertEqual(ed.doc.guides[1], {'axis': 'v', 'pos': 10})
+        ed.undo.undo()
+        self.assertEqual(ed.doc.guides, [{'axis': 'h', 'pos': 7}])
+        ed.undo.redo()
+        # shape endpoints snap to a guide within one cell
+        self.drag('line', (3, 3), (11, 5))
+        self.assertEqual(self.ch(10, 5), '#')
+        self.assertEqual(self.ch(11, 5), ' ')
+        ed.undo.undo()
+        self.drag('rect', (3, 3), (11, 8))               # row 8 snaps to the h guide at 7
+        self.assertEqual((self.ch(10, 7), self.ch(10, 3)), ('#', '#'))
+        ed.undo.undo()
+        # grab the row-7 marker on the left ruler and drag it off the canvas: deleted
+        p = on(left, 0, 7)
+        p.setX(8)
+        QTest.mousePress(left, Qt.LeftButton, Qt.NoModifier, p)
+        QTest.mouseMove(left, on(left, 0, 40))
+        QTest.mouseRelease(left, Qt.LeftButton, Qt.NoModifier, on(left, 0, 40))
+        self.assertEqual(ed.doc.guides, [{'axis': 'v', 'pos': 10}])
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.guides), 2)
+        # saved and reloaded
+        path = os.path.join(tmp(), 'g.astudio')
+        fileio.save_astudio(ed.doc, path)
+        self.assertEqual(fileio.load_astudio(path).guides, ed.doc.guides)
+        # a click on a ruler without moving into the canvas adds nothing
+        n = len(ed.doc.guides)
+        q = on(top, 5, 0)
+        q.setY(8)
+        QTest.mouseClick(top, Qt.LeftButton, Qt.NoModifier, q)
+        self.assertEqual(len(ed.doc.guides), n)
+        top.grab(), left.grab(), c.grab()                # painting with labels and markers does not raise
+        self.w.by_name['Rulers'].setChecked(False)
+        self.assertFalse(top.isVisible() or left.isVisible())
+        self.w.by_name['Rulers'].setChecked(True)
+
+    def test_navigator_zoom_fit_and_crosshair(self):
+        ed, c = self.ed, self.c
+        nav = self.w.docks['navigator'].widget()
+        self.w.docks['navigator'].show()
+        ed.resize(300, 100)
+        c.set_zoom(2.0)
+        nav.refresh()
+        sa = c.scroll
+        self.assertEqual(sa.horizontalScrollBar().value(), 0)
+        t = nav.target()
+        r = nav.view_rect()
+        self.assertTrue(t.contains(r.center()) and r.width() < t.width())
+        QTest.mouseClick(nav, Qt.LeftButton, Qt.NoModifier, QPoint(int(t.right() - 4), int(t.center().y())))
+        self.assertGreater(sa.horizontalScrollBar().value(), sa.horizontalScrollBar().maximum() * 0.8)
+        QTest.mousePress(nav, Qt.LeftButton, Qt.NoModifier, QPoint(int(t.left() + 4), int(t.center().y())))
+        QTest.mouseMove(nav, QPoint(int(t.left() + 6), int(t.center().y())))
+        QTest.mouseRelease(nav, Qt.LeftButton, Qt.NoModifier, QPoint(int(t.left() + 6), int(t.center().y())))
+        self.assertLess(sa.horizontalScrollBar().value(), sa.horizontalScrollBar().maximum() * 0.2)
+        nav.grab()
+        self.w.by_name['Zoom to Fit'].trigger()
+        vp = sa.viewport()
+        self.assertTrue(c.width() <= vp.width() and c.height() <= vp.height())
+        self.assertGreater(c.width(), vp.width() * 0.6)
+        ed.resize(40, 10)
+        self.w.by_name['Zoom to Fit'].trigger()
+        self.assertTrue(c.width() <= vp.width() and c.height() <= vp.height())
+        self.assertGreater(c.zoom, 1.0)
+        # hover crosshair: the hovered row is tinted, other rows are not
+        QTest.mouseMove(c, self.pt(5, 5))
+        img = c.grab().toImage()
+        a = img.pixelColor(30 * c.cw, 5 * c.chh + 2).lightness()
+        b = img.pixelColor(30 * c.cw, 7 * c.chh + 2).lightness()
+        self.assertGreater(a, b)
 
 
 if __name__ == '__main__':

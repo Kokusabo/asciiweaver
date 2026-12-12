@@ -4,7 +4,13 @@ import random
 from PySide6.QtCore import Qt
 
 from . import draw
-from .model import EMPTY
+from .model import EMPTY, lerp_color
+
+FALLBACK = (0xFFFFFF, 0x000000)  # fill colors when fg/bg are still "default"
+
+
+def sel_mode(mods):
+    return 'add' if mods & Qt.ShiftModifier else 'sub' if mods & Qt.AltModifier else 'new'
 
 
 class Tool:
@@ -54,7 +60,13 @@ class Pencil(Tool):
         return self.ed.brush()
 
     def stamp(self, x, y):
-        o = self.ed.opts
+        o, b = self.ed.opts, self.ed.brush_cells
+        if b and self.name == 'pencil':  # a multi-cell brush; EMPTY cells stay transparent
+            w, h, cells = b
+            for i, c in enumerate(cells):
+                if c != EMPTY:
+                    self.ed.put(x - w // 2 + i % w, y - h // 2 + i // w, c)
+            return
         for px, py in draw.brush(x, y, o['size'], o['round']):
             self.ed.put(px, py, self.cell())
 
@@ -115,7 +127,7 @@ class Line(Tool):
     name, label, key = 'line', 'Line', 'L'
 
     def press(self, x, y, mods):
-        self.start = (x, y)
+        self.start = self.ed.snap(x, y)
         self.move(x, y, mods)
 
     def cells(self, x0, y0, x1, y1):
@@ -130,7 +142,7 @@ class Line(Tool):
         return {p: c for p in draw.line(x0, y0, x1, y1)}
 
     def move(self, x, y, mods):
-        self.preview = self.cells(*self.start, x, y)
+        self.preview = self.cells(*self.start, *self.ed.snap(x, y))
 
     def release(self, x, y, mods):
         self.apply_preview(self.label)
@@ -156,7 +168,7 @@ class Rect(Line):
         return {p: ed.brush() for p in draw.rect(x0, y0, x1, y1, o['fill'])}
 
     def move(self, x, y, mods):
-        self.preview = self.shape(*self.end_point(x, y, mods))
+        self.preview = self.shape(*self.end_point(*self.ed.snap(x, y), mods))
 
 
 class Ellipse(Rect):
@@ -172,6 +184,7 @@ class Connector(Line):
     def move(self, x, y, mods):
         o, ed = self.ed.opts, self.ed
         style = o['box'] if o['box'] != 'none' else 'single'
+        x, y = ed.snap(x, y)
         pts = draw.elbow(*self.start, x, y)
         cells = self.box_cells(draw.path_masks(pts), style)
         heads = draw.connector(*self.start, x, y, style, o['heads'])
@@ -182,13 +195,82 @@ class Connector(Line):
 
 
 class Fill(Tool):
+    """Solid fill paints on press. Gradient and dither take a drag direction and paint on release."""
     name, label, key = 'fill', 'Fill', 'G'
 
+    def region(self, x, y):
+        ed = self.ed
+        return sorted(ed.sel_cells()) if ed.selection and ed.opts['fill_mode'] != 'solid' else draw.flood(ed.grid(), x, y, ed.opts['match'], ed.opts['contiguous'])
+
     def press(self, x, y, mods):
-        g, o = self.ed.grid(), self.ed.opts
-        for i in draw.flood(g, x, y, o['match'], o['contiguous']):
-            self.ed.put(i % g.w, i // g.w)
-        self.ed.end('Fill')
+        self.start = (x, y)
+        self.idx = self.region(x, y)
+        if self.ed.opts['fill_mode'] == 'solid':
+            self.ed.region_fill({i: self.ed.brush() for i in self.idx})
+        else:
+            self.move(x, y, mods)
+
+    def cells(self, end):
+        ed, o, W = self.ed, self.ed.opts, self.ed.doc.w
+        p0, p1 = self.start, end
+        if p0 == p1 and self.idx:  # a click: sweep the region left to right
+            xs = [i % W for i in self.idx]
+            p0, p1 = (min(xs), p0[1]), (max(xs), p0[1])
+        fg, bg = (c if c is not None else d for c, d in zip((ed.fg, ed.bg), FALLBACK))
+        out = {}
+        for i in self.idx:
+            x, y = i % W, i // W
+            t = draw.gradient_t((x, y), p0, p1)
+            if o['fill_mode'] == 'gradient':
+                col = lerp_color(fg, bg, t)
+                out[i] = (' ', None, col) if ed.ch == ' ' else (ed.ch, col, None)
+            else:
+                ramp = o['dither_ramp']
+                k = draw.dither_level(t, x, y, len(ramp) if ramp else 2)
+                out[i] = (ramp[k], ed.fg, ed.bg) if ramp else ('█', (fg, bg)[k], None)
+        return out
+
+    def move(self, x, y, mods):
+        if self.ed.opts['fill_mode'] != 'solid':
+            self.preview = {(i % self.ed.doc.w, i // self.ed.doc.w): c for i, c in self.cells((x, y)).items()}
+
+    def release(self, x, y, mods):
+        if self.ed.opts['fill_mode'] != 'solid' and self.idx:
+            self.preview = {}
+            self.ed.region_fill(self.cells((x, y)))
+
+
+class PixelPencil(Tool):
+    """Two pixels per cell, painted as '▀' with the top half in fg and the bottom half in bg.
+    The canvas hands this tool half-cell rows (y = 2 * row + half)."""
+    name, label, key, subcell = 'pixel', 'Pixel Pencil', 'U', True
+
+    @staticmethod
+    def halves(c):
+        ch, fg, bg = c
+        return (fg, bg) if ch == '▀' else (bg, fg) if ch == '▄' else (fg, fg) if ch == '█' else (bg, bg)
+
+    def paint(self, x, py):
+        ed = self.ed
+        g = ed.grid()
+        if not g.inb(x, py // 2):
+            return
+        halves = list(self.halves(g.get(x, py // 2)))
+        halves[py % 2] = ed.fg  # default color erases the half
+        top, bot = halves
+        ed.put(x, py // 2, EMPTY if top is bot is None else ('▄', bot, None) if top is None else ('▀', top, bot))
+
+    def press(self, x, y, mods):
+        self.last = (x, y)
+        self.paint(x, y)
+
+    def move(self, x, y, mods):
+        for p in draw.line(*self.last, x, y)[1:]:
+            self.paint(*p)
+        self.last = (x, y)
+
+    def release(self, x, y, mods):
+        self.ed.end(self.label)
 
 
 class Picker(Tool):
@@ -204,12 +286,16 @@ class Select(Tool):
     def press(self, x, y, mods):
         ed = self.ed
         self.mode = 'new'
+        self.amode = sel_mode(mods)
         f = ed.floating
-        if f and f['x'] <= x < f['x'] + f['w'] and f['y'] <= y < f['y'] + f['h']:
+        if self.amode != 'new':
+            ed.commit_floating()
+            self.mode, self.base = 'shape', ed.sel_cells() or set()
+        elif f and f['x'] <= x < f['x'] + f['w'] and f['y'] <= y < f['y'] + f['h']:
             self.mode = 'drag'
         elif f:
             ed.commit_floating()
-        elif ed.selection and _inside(ed.selection, x, y):
+        elif ed.selection and _inside(ed.selection, x, y) and (ed.sel_mask is None or y * ed.doc.w + x in ed.sel_mask):
             ed.lift_selection()
             self.mode = 'drag' if ed.floating else 'new'
         self.start = self.last = (x, y)
@@ -222,16 +308,34 @@ class Select(Tool):
             ed.floating['x'] += x - self.last[0]
             ed.floating['y'] += y - self.last[1]
             ed.stateChanged.emit()
-        elif self.mode == 'new':
+        elif self.mode in ('new', 'shape'):
             x0, y0 = self.start
             x1 = max(0, min(ed.doc.w - 1, x)); y1 = max(0, min(ed.doc.h - 1, y))
             x0 = max(0, min(ed.doc.w - 1, x0)); y0 = max(0, min(ed.doc.h - 1, y0))
-            ed.set_selection((min(x0, x1), min(y0, y1), abs(x1 - x0) + 1, abs(y1 - y0) + 1))
+            r = (min(x0, x1), min(y0, y1), abs(x1 - x0) + 1, abs(y1 - y0) + 1)
+            if self.mode == 'new':
+                ed.set_selection(r)
+            else:
+                W = ed.doc.w
+                ed.select_cells({yy * W + xx for yy in range(r[1], r[1] + r[3]) for xx in range(r[0], r[0] + r[2])},
+                                self.amode, self.base)
         self.last = (x, y)
 
     def release(self, x, y, mods):
         if self.mode == 'new' and (x, y) == self.start:
             self.ed.set_selection(None)
+        elif self.mode == 'shape' and (x, y) == self.start:
+            self.move(x, y, mods)
+
+
+class Wand(Tool):
+    """Select the cells matching the clicked one (Fill's contiguous/match options). Shift adds, Alt subtracts."""
+    name, label, key = 'wand', 'Magic Wand', 'W'
+
+    def press(self, x, y, mods):
+        ed, o = self.ed, self.ed.opts
+        ed.commit_floating()
+        ed.select_cells(draw.flood(ed.grid(), x, y, o['match'], o['contiguous']), sel_mode(mods))
 
 
 def _inside(r, x, y):
@@ -325,4 +429,4 @@ class EmitterTool(Tool):
             self.ed.emittersChanged.emit()
 
 
-TOOLS = [Select, Pencil, Eraser, Line, Rect, Ellipse, Connector, Fill, Text, TextBox, Picker, Spray, Shade, EmitterTool]
+TOOLS = [Select, Wand, Pencil, PixelPencil, Eraser, Line, Rect, Ellipse, Connector, Fill, Text, TextBox, Picker, Spray, Shade, EmitterTool]

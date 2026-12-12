@@ -1,16 +1,17 @@
 """Dock panels."""
+import os
 from dataclasses import fields
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDockWidget, QDoubleSpinBox, QFormLayout,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
                                QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import animate, draw, particles
+from . import animate, draw, particles, stamps
 from .canvas import GridView, qcolor, render_image
-from .model import ANSI16, XTERM256, Tag
+from .model import ANSI16, XTERM256, Grid, Tag
 
 
 def dock(title, name, widget):
@@ -48,8 +49,10 @@ OPTION_TOOLS = {
     'fill': {'rect', 'ellipse'},
     'line_mode': {'line'},
     'box': {'line', 'rect', 'connector', 'textbox'},
-    'contiguous': {'fill'},
-    'match': {'fill'},
+    'contiguous': {'fill', 'wand'},
+    'match': {'fill', 'wand'},
+    'fill_mode': {'fill'},
+    'dither_ramp': {'fill'},
     'heads': {'connector'},
     'density': {'spray'},
     'ramp': {'shade'},
@@ -87,6 +90,11 @@ class ToolOptionsPanel(QWidget):
         self.add('line_mode', 'Line chars', combo('line_mode', [('Brush char', 'char'), ('Auto - | / \\', 'auto'),
                                                                 ('Box lines', 'box')]))
         self.add('box', 'Box style', combo('box', [('None (brush char)', 'none')] + [(s.title(), s) for s in draw.BOX_STYLES]))
+        self.add('fill_mode', 'Fill with', combo('fill_mode', [('Solid', 'solid'), ('Gradient (drag)', 'gradient'), ('Dither (drag)', 'dither')]))
+        dr = QLineEdit(o['dither_ramp'])
+        dr.setPlaceholderText('empty: fg / bg')
+        dr.textChanged.connect(lambda t: o.__setitem__('dither_ramp', t))
+        self.add('dither_ramp', 'Dither ramp', dr)
         self.add('contiguous', 'Fill mode', combo('contiguous', [('Contiguous', True), ('Global', False)]))
         self.add('match', 'Match', combo('match', [('Char + colors', 'both'), ('Char', 'char'), ('Colors', 'color')]))
         self.add('heads', 'Arrowheads', combo('heads', [('End', 'end'), ('Both', 'both'), ('None', 'none')]))
@@ -755,3 +763,112 @@ class ParticlesPanel(QWidget):
         if self.timer.isActive():
             self.toggle_preview()
         self.ed.bake_particles(self.frames.value(), self.seed.value(), self.fps.value(), self.target.currentIndex() == 0)
+
+
+class StampsPanel(QWidget):
+    """Built-in and user stamps; clicking one asks the window to paste it as a floating selection."""
+    chosen = Signal(int, int, object)
+
+    def __init__(self, ed, save):
+        super().__init__()
+        self.ed = ed
+        self.items = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.list = QListWidget()
+        self.list.itemClicked.connect(self.click)
+        self.list.currentRowChanged.connect(self.show_preview)
+        lay.addWidget(self.list, 1)
+        self.view = GridView(10)
+        sa = QScrollArea()
+        sa.setWidget(self.view)
+        sa.setMinimumHeight(110)
+        lay.addWidget(sa)
+        lay.addWidget(row(button('Save selection…', save, 'Save the selection as a user stamp'),
+                          button('Delete', self.delete, 'Delete the highlighted user stamp')))
+        self.refresh()
+
+    def refresh(self):
+        self.items = stamps.all_stamps()
+        self.list.clear()
+        for s in self.items:
+            self.list.addItem(f"{s['name']}{' (mine)' if s['user'] else ''}   {s['w']}×{s['h']}")
+        self.show_preview(-1)
+
+    def show_preview(self, i):
+        s = self.items[i] if 0 <= i < len(self.items) else None
+        self.view.set_grid(Grid(s['w'], s['h'], s['cells']) if s else None)
+
+    def click(self, it):
+        s = self.items[self.list.row(it)]
+        self.chosen.emit(s['w'], s['h'], s['cells'])
+
+    def delete(self):
+        i = self.list.currentRow()
+        if 0 <= i < len(self.items) and self.items[i]['user']:
+            try:
+                os.unlink(self.items[i]['path'])
+            except OSError:
+                pass
+            self.refresh()
+
+
+class NavigatorPanel(QWidget):
+    """Minimap of the composited frame with the visible part outlined; click or drag to scroll there."""
+
+    def __init__(self, ed, canvas):
+        super().__init__()
+        self.ed, self.canvas = ed, canvas
+        self.img = None
+        self.setMinimumSize(160, 110)
+        self.timer = QTimer(self, singleShot=True, interval=80)  # edits arrive in bursts
+        self.timer.timeout.connect(self.refresh)
+        for sig in (ed.changed, ed.structureChanged):
+            sig.connect(self.timer.start)
+        for sig in (canvas.zoomChanged, canvas.viewChanged):
+            sig.connect(lambda *_: self.update())
+        self.refresh()
+
+    def refresh(self):
+        c = self.canvas
+        self.img = render_image(self.ed.composite(), c.family, 6, c.ink, c.paper)
+        self.update()
+
+    def target(self):
+        """Rectangle the minimap is drawn in: the image scaled to fit, centred."""
+        s = min(self.width() / self.img.width(), self.height() / self.img.height())
+        w, h = self.img.width() * s, self.img.height() * s
+        return QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+
+    def view_rect(self):
+        c, t = self.canvas, self.target()
+        sa = c.scroll
+        vw, vh = sa.viewport().width(), sa.viewport().height()
+        fx, fy = sa.horizontalScrollBar().value() / c.width(), sa.verticalScrollBar().value() / c.height()
+        return QRectF(t.x() + fx * t.width(), t.y() + fy * t.height(),
+                      min(1, vw / c.width()) * t.width(), min(1, vh / c.height()) * t.height())
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(self.canvas.paper).darker(120))
+        if self.img is None or self.canvas.scroll is None:
+            return
+        t = self.target()
+        p.drawImage(t, self.img)
+        r = self.view_rect()
+        p.fillRect(r, QColor(255, 176, 0, 40))
+        p.setPen(QPen(QColor('#ffb000'), 1.5))
+        p.drawRect(r)
+
+    def scroll_to(self, pos):
+        c, t, sa = self.canvas, self.target(), self.canvas.scroll
+        fx = (pos.x() - t.x()) / t.width()
+        fy = (pos.y() - t.y()) / t.height()
+        sa.horizontalScrollBar().setValue(round(fx * c.width() - sa.viewport().width() / 2))
+        sa.verticalScrollBar().setValue(round(fy * c.height() - sa.viewport().height() / 2))
+
+    def mousePressEvent(self, ev):
+        if self.img:
+            self.scroll_to(ev.position())
+
+    mouseMoveEvent = mousePressEvent

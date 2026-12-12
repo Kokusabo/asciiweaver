@@ -1,11 +1,15 @@
+import json
 import os
 import random
+import shutil
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from ascii_studio import animate, convert, draw, fileio, particles
+from ascii_studio import animate, convert, draw, fileio, particles, stamps
 from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, Tag, apply_diff, composite, diff, nearest, XTERM256
 
 
@@ -549,6 +553,110 @@ class TestExports(unittest.TestCase):
         self.assertEqual([os.path.basename(x) for x in paths], ['x_0001.txt', 'x_0002.txt'])
         with open(paths[1], encoding='utf-8') as f:
             self.assertEqual(f.read(), '\n &\n')
+
+
+class TestDrawB3(unittest.TestCase):
+    def test_rotate_char_map(self):
+        for a, b in (('─', '│'), ('-', '|'), ('/', '\\'), ('═', '║'), ('▀', '▐'), ('▐', '▄'), ('┌', '┐'), ('┐', '┘'), ('├', '┬'), ('┴', '├')):
+            self.assertEqual(draw.rotate_char(a, True), b)
+            self.assertEqual(draw.rotate_char(b, False), a)
+        for c in draw.ROT_CW:  # four turns come back
+            x = c
+            for _ in range(4):
+                x = draw.rotate_char(x)
+            self.assertEqual(x, c)
+        self.assertEqual(draw.rotate_char('x'), 'x')
+
+    def test_rotate_cells(self):
+        cells = [(c, None, None) for c in 'abcdef']  # 3 wide, 2 high
+        w, h, out = draw.rotate_cells(cells, 3, 2, True)
+        self.assertEqual((w, h, ''.join(c[0] for c in out)), (2, 3, 'daebfc'))
+        w, h, out = draw.rotate_cells(cells, 3, 2, False)
+        self.assertEqual(''.join(c[0] for c in out), 'cfbead')
+        w, h, back = draw.rotate_cells(draw.rotate_cells(cells, 3, 2)[2], 2, 3, False)
+        self.assertEqual(back, cells)
+
+    def test_scale_cells(self):
+        cells = [(c, None, None) for c in 'abcd']
+        w, h, out = draw.scale_cells(cells, 2, 2, 200)
+        self.assertEqual((w, h, ''.join(c[0] for c in out)), (4, 4, 'aabbaabbccddccdd'))
+        w, h, out = draw.scale_cells(cells, 2, 2, 50)
+        self.assertEqual((w, h, out[0][0]), (1, 1, 'a'))
+
+    def test_dither_and_gradient(self):
+        self.assertTrue(all(draw.dither_level(0, x, y, 2) == 0 and draw.dither_level(1, x, y, 2) == 1 for x in range(4) for y in range(4)))
+        half = sum(draw.dither_level(0.5, x, y, 2) for x in range(4) for y in range(4))
+        self.assertEqual(half, 8)  # 4x4 Bayer: 50% covers exactly half
+        self.assertEqual(draw.dither_level(0.5, 0, 0, 5), 2)  # ramp middle level
+        self.assertEqual(draw.gradient_t((0, 0), (0, 0), (10, 0)), 0)
+        self.assertEqual(draw.gradient_t((5, 3), (0, 0), (10, 0)), 0.5)
+        self.assertEqual(draw.gradient_t((99, 0), (0, 0), (10, 0)), 1)
+        self.assertEqual(draw.gradient_t((1, 1), (2, 2), (2, 2)), 0)
+
+    def test_replace_cells(self):
+        cells = [('a', 1, None), ('a', 2, None), ('b', 1, 5)]
+        self.assertEqual(draw.replace_cells(cells, ('a', 1, ...), ('z', ..., 9)), [('z', 1, 9), ('a', 2, None), ('b', 1, 5)])
+        self.assertEqual(draw.replace_cells(cells, (..., ..., None), (..., None, ...))[:2], [('a', None, None)] * 2)
+        self.assertEqual(draw.replace_cells(cells, ('q', ..., ...), ('z', ..., ...)), cells)
+
+
+class TestStamps(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        p = mock.patch.dict(os.environ, {'XDG_DATA_HOME': self.dir})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_builtins_load(self):
+        names = [s['name'] for s in stamps.all_stamps() if not s['user']]
+        self.assertGreaterEqual(len(names), 8)
+        for n in ('Window', 'Button', 'Checkbox', 'Progress Bar', 'Table', 'Arrows', 'Tree', 'Heart'):
+            self.assertIn(n, names)
+
+    def test_user_stamp_roundtrip(self):
+        cells = [('a', 0xff0000, None), EMPTY, ('b', None, 0x00ff00), ('c', 1, 2)]
+        path = stamps.save_user('my/stamp!', 2, 2, cells)
+        self.assertEqual(os.path.basename(path), 'mystamp.json')
+        got = [s for s in stamps.all_stamps() if s['user']]
+        self.assertEqual((got[0]['name'], got[0]['w'], got[0]['h'], got[0]['cells']), ('mystamp', 2, 2, cells))
+        with self.assertRaises(ValueError):
+            stamps.save_user('!!!', 1, 1, [EMPTY])
+        with self.assertRaises(ValueError):
+            stamps.save_user('big', 201, 1, [EMPTY] * 201)
+
+    def test_untrusted_files(self):
+        d = stamps.user_dir()
+        os.makedirs(d)
+
+        def write(name, data):
+            with open(os.path.join(d, name), 'wb') as f:
+                f.write(data)
+            return os.path.join(d, name)
+        ok = {'format': stamps.FORMAT, 'width': 1, 'height': 1, 'grid': {'chars': ['x']}}
+        bad = [b'', b'[', b'[' * 100000, b'null', b'{"format": "no"}', b'\xff\xfe',
+               json.dumps(dict(ok, width=0)).encode(), json.dumps(dict(ok, width=10 ** 9)).encode(),
+               json.dumps(dict(ok, width=True)).encode(), json.dumps(dict(ok, grid={'chars': ['\x1b']})).encode(),
+               json.dumps(dict(ok, grid={'chars': ['xx']})).encode(), json.dumps(dict(ok, grid={'chars': ['x'], 'fg': [-1]})).encode(),
+               b' ' * (stamps.MAX_FILE + 1)]
+        for i, data in enumerate(bad):
+            with self.assertRaises((ValueError, OSError), msg=data[:30]):
+                stamps.load_json(write(f'b{i}.json', data))
+        write('good.json', json.dumps(ok).encode())
+        self.assertEqual([s['name'] for s in stamps.all_stamps() if s['user']], ['good'])  # bad ones are skipped
+        # text stamps: control chars cleaned, size capped
+        self.assertEqual(stamps.load_txt(write('t.txt', b'a\x1bb\n  c\n\n'))[:2], (3, 2))
+        self.assertEqual(stamps.load_txt(write('t.txt', b'a\x1bb'))[2][1], (' ', None, None))
+        for data in (b'', b'x' * 201, b'x\n' * 201):
+            with self.assertRaises(ValueError):
+                stamps.load_txt(write('t.txt', data))
+        rng = random.Random(1)
+        for _ in range(200):  # fuzz: only ValueError/OSError may escape
+            data = bytes(rng.randrange(256) for _ in range(rng.randrange(80)))
+            try:
+                stamps.load_json(write('z.json', data))
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == '__main__':

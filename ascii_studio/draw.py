@@ -243,6 +243,59 @@ def mirror_char(ch, horizontal=True):
     return (MIRROR_H if horizontal else MIRROR_V).get(ch, ch)
 
 
+# Clockwise successor of each char; the inverse map is the counter-clockwise rotation.
+_ROT_CYCLES = ['─│', '-|', '/\\', '═║', '━┃', '┌┐┘└', '├┬┤┴', '╔╗╝╚', '╠╦╣╩', '┏┓┛┗', '┣┳┫┻', '╭╮╯╰',
+               '▀▐▄▌', '▘▝▗▖', '▲▶▼◀', '←↑→↓', '^>v<']
+ROT_CW = {c: cyc[(i + 1) % len(cyc)] for cyc in _ROT_CYCLES for i, c in enumerate(cyc)}
+ROT_CCW = {b: a for a, b in ROT_CW.items()}
+
+
+def rotate_char(ch, cw=True):
+    return (ROT_CW if cw else ROT_CCW).get(ch, ch)
+
+
+def rotate_cells(cells, w, h, cw=True):
+    """Rotate 90 degrees. Returns (new_w, new_h, cells)."""
+    out = []
+    for ny in range(w):
+        for nx in range(h):
+            sx, sy = (ny, h - 1 - nx) if cw else (w - 1 - ny, nx)
+            c = cells[sy * w + sx]
+            out.append((rotate_char(c[0], cw), c[1], c[2]))
+    return h, w, out
+
+
+def scale_cells(cells, w, h, pct):
+    """Nearest-neighbour scale by pct percent. Returns (new_w, new_h, cells)."""
+    nw, nh = max(1, round(w * pct / 100)), max(1, round(h * pct / 100))
+    return nw, nh, [cells[min(h - 1, y * h // nh) * w + min(w - 1, x * w // nw)] for y in range(nh) for x in range(nw)]
+
+
+_BAYER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+
+
+def dither_level(t, x, y, n):
+    """Level 0..n-1 for coverage t in 0..1 at cell (x, y): ordered 4x4 Bayer dithering."""
+    v = max(0.0, min(1.0, t)) * (n - 1)
+    i = int(v)
+    return min(n - 1, i + (v - i > (_BAYER[y % 4][x % 4] + 0.5) / 16))
+
+
+def gradient_t(p, p0, p1):
+    """Position of cell p along the p0->p1 drag, 0..1. Cells are ~2x taller than wide, so y counts double."""
+    dx, dy = p1[0] - p0[0], (p1[1] - p0[1]) * 2
+    d = dx * dx + dy * dy
+    if not d:
+        return 0.0
+    return max(0.0, min(1.0, ((p[0] - p0[0]) * dx + (p[1] - p0[1]) * 2 * dy) / d))
+
+
+def replace_cells(cells, find, repl):
+    """find/repl are (ch, fg, bg) triples where ... means any (find) or unchanged (repl)."""
+    return [tuple(v if r is ... else r for r, v in zip(repl, c)) if all(f is ... or f == v for f, v in zip(find, c)) else c
+            for c in cells]
+
+
 def flip_cells(cells, w, h, horizontal=True):
     out = []
     for y in range(h):

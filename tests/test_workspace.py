@@ -13,6 +13,7 @@ _TMP = tempfile.mkdtemp(prefix='ascii-studio-ws-')
 atexit.register(shutil.rmtree, _TMP, True)
 os.environ['XDG_CONFIG_HOME'] = os.path.join(_TMP, 'config')
 os.environ['XDG_STATE_HOME'] = os.path.join(_TMP, 'state')
+os.environ['XDG_DATA_HOME'] = os.path.join(_TMP, 'data')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from PySide6.QtCore import Qt

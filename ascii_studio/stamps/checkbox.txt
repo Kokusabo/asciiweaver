@@ -1,0 +1,4 @@
+[x] Checked
+[ ] Unchecked
+(•) Selected
+( ) Option

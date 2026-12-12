@@ -8,13 +8,13 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication,
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
                                QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
-from . import fileio, theme
-from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll
-from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
+from . import fileio, stamps, theme
+from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll, with_rulers
+from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ReplaceDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
                       TextBoxDialog, TranscribeDialog, TweenDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
-from .panels import CharsPanel, ParticlesPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
+from .panels import CharsPanel, NavigatorPanel, ParticlesPanel, StampsPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
 from .start import StartScreen
 from .tools import TOOLS
 
@@ -30,7 +30,7 @@ MAX_IMPORT = 16 * 1024 * 1024
 OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;ASCII Studio (*.astudio);;Text / ANSI (*.txt *.ans *.asc *.nfo *.diz);;All files (*)'
 TOOL_GLYPHS = {'select': '⬚', 'pencil': '✎', 'eraser': '⌫', 'line': '╱', 'rect': '▭', 'ellipse': '◯',
                'connector': '↳', 'fill': '◍', 'text': 'T', 'textbox': '¶', 'picker': '⊙', 'spray': '⁘',
-               'shade': '▒', 'emitter': '✺'}
+               'shade': '▒', 'emitter': '✺', 'wand': '✦', 'pixel': '▀'}
 
 
 class MainWindow(QMainWindow):
@@ -50,7 +50,8 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(self.tabs)
-        lay.addWidget(make_scroll(self.canvas), 1)
+        self.rulers_box = with_rulers(self.canvas, make_scroll(self.canvas))
+        lay.addWidget(self.rulers_box, 1)
         self.stack = QStackedWidget()
         self.start = StartScreen(self)
         self.start.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)  # its cards must not set the window's minimum width
@@ -408,6 +409,12 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(layers, hist)
         layers.raise_()
         self.add_particles_dock(layers)
+        add(Qt.LeftDockWidgetArea, 'Navigator', 'navigator', NavigatorPanel(ed, self.canvas))
+        self.stamps = StampsPanel(ed, self.save_stamp)
+        self.stamps.chosen.connect(lambda w, h, cells: self.float_in(w, h, cells, *ed.anchor(), 'Stamp'))
+        st = add(Qt.RightDockWidgetArea, 'Stamps', 'stamps', self.stamps)
+        self.tabifyDockWidget(layers, st)
+        layers.raise_()
         pv = add(Qt.RightDockWidgetArea, 'Preview', 'preview', PreviewPanel(ed))
         pv.setFloating(True)
         pv.hide()
@@ -456,6 +463,18 @@ class MainWindow(QMainWindow):
         m.addAction(a('Flip &Horizontal', lambda: ed.flip(True), 'Ctrl+Shift+H'))
         m.addAction(a('Flip &Vertical', lambda: ed.flip(False), 'Ctrl+Shift+J'))
         m.addAction(a('&Fill Selection', ed.fill_selection, 'Ctrl+Shift+F'))
+        m.addAction(a('Pattern Fill', ed.pattern_fill))
+        m.addAction(a('&Replace…', self.replace, 'Ctrl+H'))
+        m.addSeparator()
+        m.addAction(a('Select Same Char', lambda: ed.select_same('char')))
+        m.addAction(a('Select Same Color', lambda: ed.select_same('color')))
+        tm = m.addMenu('&Transform Selection')
+        tm.addAction(a('Rotate 90° CW', lambda: ed.rotate(True)))
+        tm.addAction(a('Rotate 90° CCW', lambda: ed.rotate(False)))
+        tm.addAction(a('Scale…', self.scale))
+        m.addAction(a('Use Selection as Brush', ed.use_as_brush))
+        m.addAction(a('Clear Brush', ed.clear_brush))
+        m.addAction(a('Save Selection as Stamp…', self.save_stamp))
         m.addSeparator()
         m.addAction(a('&Command Palette…', self.palette, 'Ctrl+K'))
         m.addAction(a('Pre&ferences…', self.preferences, QKeySequence.Preferences))
@@ -470,6 +489,8 @@ class MainWindow(QMainWindow):
         m.addAction(zin)
         m.addAction(a('Zoom &Out', lambda: self.canvas.set_zoom(self.canvas.zoom * 0.8), QKeySequence.ZoomOut, glyph='－'))
         m.addAction(a('&Actual Size', lambda: self.canvas.set_zoom(1.0), 'Ctrl+0'))
+        m.addAction(a('Zoom to &Fit', self.canvas.zoom_fit, 'Ctrl+1'))
+        m.addAction(a('&Rulers', self.show_rulers, None, True, True))
         m.addAction(a('&Grid', lambda v: (setattr(self.canvas, 'show_grid', v), self.canvas.update()), 'Ctrl+G', True, glyph='▦'))
         self.onion_act = a('Onion &Skin', self.timeline.onion.setChecked, 'Ctrl+Shift+O', True, glyph='◐')
         self.timeline.onion.toggled.connect(self.onion_act.setChecked)  # keep menu, toolbar and checkbox in step
@@ -848,6 +869,38 @@ class MainWindow(QMainWindow):
         else:
             self.ed.paste()
         self.canvas.setFocus()  # so Enter commits
+
+    def show_rulers(self, on):
+        for w in (*self.rulers_box.rulers, self.rulers_box.corner):
+            w.setVisible(on)
+
+    def replace(self):
+        ed = self.ed
+        x, y = ed.anchor()
+        c = ed.grid().get(x, y)
+        dlg = ReplaceDialog(self, c[0] if c[0] != ' ' else '')
+        if dlg.exec():
+            n = ed.replace(*dlg.values())
+            ed.message.emit(f'Replaced {n} cells' if n else 'Nothing to replace')
+
+    def scale(self):
+        pct, ok = QInputDialog.getInt(self, 'Scale Selection', 'Percent:', 200, 50, 400, 25)
+        if ok:
+            self.ed.scale(pct)
+
+    def save_stamp(self):
+        ed = self.ed
+        if not (ed.selection or ed.floating):
+            ed.message.emit('Select something first')
+            return
+        name, ok = QInputDialog.getText(self, 'Save Stamp', 'Stamp name:')
+        if ok and name.strip():
+            try:
+                stamps.save_user(name, *ed.selected_cells())
+            except (OSError, ValueError) as e:
+                QMessageBox.warning(self, APP, f'Could not save the stamp:\n{e}')
+                return
+            self.stamps.refresh()
 
     def resize_dialog(self):
         dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h, resize=True)

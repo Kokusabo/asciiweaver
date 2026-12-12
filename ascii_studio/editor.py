@@ -45,7 +45,7 @@ class DocCommand(QUndoCommand):
 
 
 DEFAULT_OPTS = dict(size=1, round=False, fill=False, box='none', line_mode='char', contiguous=True,
-                    match='both', heads='end', density=6, ramp=draw.SHADE_RAMP)
+                    match='both', heads='end', density=6, ramp=draw.SHADE_RAMP, fill_mode='solid', dither_ramp='')
 
 
 class Session:
@@ -56,7 +56,8 @@ class Session:
         self.doc, self.path = doc, path
         self.undo = QUndoStack(parent)
         self.frame = self.layer = 0
-        self.selection = None   # (x, y, w, h)
+        self.selection = None   # (x, y, w, h): bounding box
+        self.sel_mask = None    # set of grid indices inside the box; None means the whole box
         self.floating = None    # dict(x, y, w, h, cells, label)
         self.emitter_index = -1
 
@@ -75,8 +76,10 @@ class Editor(QObject):
     textBoxRequested = Signal(int, int, int, int)
     emittersChanged = Signal()
 
-    doc, undo, path, frame, layer, selection, floating, emitters, emitter_index = map(
-        _per_session, 'doc undo path frame layer selection floating emitters emitter_index'.split())
+    doc, undo, path, frame, layer, sel_mask, floating, emitters, emitter_index = map(
+        _per_session, 'doc undo path frame layer sel_mask floating emitters emitter_index'.split())
+    # assigning a plain rectangle drops any mask
+    selection = property(lambda self: self.s.selection, lambda self, v: (setattr(self.s, 'selection', v), setattr(self.s, 'sel_mask', None)))
 
     def __init__(self, doc=None):
         super().__init__()
@@ -90,6 +93,7 @@ class Editor(QObject):
         self.sym_x = self.sym_y = False
         self.opts = dict(DEFAULT_OPTS)
         self.clipboard = None   # (w, h, cells)
+        self.brush_cells = None  # (w, h, cells): multi-cell pencil brush
         self.recent = []
         self._snap = None
         self._snap_grid = None
@@ -220,10 +224,11 @@ class Editor(QObject):
     def snapshot(self):
         d = self.doc
         return (d.w, d.h, [copy.copy(l) for l in d.layers], [(f.duration_ms, list(f.grids)) for f in d.frames],
-                [copy.copy(t) for t in d.tags])
+                [copy.copy(t) for t in d.tags], [dict(g) for g in d.guides])
 
     def _restore(self, s):
-        w, h, layers, frames, tags = s
+        w, h, layers, frames, tags, guides = s
+        self.doc.guides = [dict(g) for g in guides]
         self.doc.w, self.doc.h = w, h
         self.doc.layers = [copy.copy(l) for l in layers]
         self.doc.frames = [Frame(dur, list(gs)) for dur, gs in frames]
@@ -431,9 +436,40 @@ class Editor(QObject):
     def sel_rect(self):
         return self.selection or (0, 0, self.doc.w, self.doc.h)
 
-    def set_selection(self, r):
+    def set_selection(self, r, mask=None):
         self.selection = r
+        self.sel_mask = mask
         self.stateChanged.emit()
+
+    def sel_cells(self):
+        """Grid indices of the selection (mask or clipped box); None when nothing is selected."""
+        if not self.selection:
+            return None
+        if self.sel_mask is not None:
+            return self.sel_mask
+        x, y, w, h = self.selection
+        W = self.doc.w
+        return {yy * W + xx for yy in range(max(0, y), min(self.doc.h, y + h)) for xx in range(max(0, x), min(W, x + w))}
+
+    def select_cells(self, idx, mode='new', base=None):
+        """Select grid indices; mode 'add' or 'sub' combines with `base` (default: the current selection)."""
+        cur = base if base is not None else self.sel_cells() or set()
+        idx = cur | set(idx) if mode == 'add' else cur - set(idx) if mode == 'sub' else set(idx)
+        if not idx:
+            return self.set_selection(None)
+        W = self.doc.w
+        xs, ys = [i % W for i in idx], [i // W for i in idx]
+        r = (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+        self.set_selection(r, None if len(idx) == r[2] * r[3] else idx)
+
+    def select_same(self, match):
+        """Select every cell of the layer matching the anchor cell's char or colors."""
+        x, y = self.anchor()
+        self.select_cells(draw.flood(self.grid(), x, y, match, False))
+
+    def _sel_points(self):
+        W = self.doc.w
+        return [(i % W, i // W) for i in sorted(self.sel_cells() or ())]
 
     def float_cells(self, w, h, cells, x, y, label='Paste'):
         self.flush()
@@ -450,11 +486,11 @@ class Editor(QObject):
             return
         x, y, w, h = self.selection
         g = self.grid()
-        cells = g.crop(x, y, w, h).cells
+        cells = [EMPTY] * (w * h)
         self.begin()
-        for yy in range(y, y + h):
-            for xx in range(x, x + w):
-                g.set(xx, yy, EMPTY)
+        for px, py in self._sel_points():
+            cells[(py - y) * w + px - x] = g.get(px, py)
+            g.set(px, py, EMPTY)
         self.floating = dict(x=x, y=y, w=w, h=h, cells=cells, label='Move')
         self.selection = None
         self.stateChanged.emit()
@@ -483,7 +519,11 @@ class Editor(QObject):
             f = self.floating
             return f['w'], f['h'], list(f['cells'])
         x, y, w, h = self.sel_rect()
-        return w, h, self.grid().crop(x, y, w, h).cells
+        cells = self.grid().crop(x, y, w, h).cells
+        if self.sel_mask is not None:
+            W = self.doc.w
+            cells = [c if (y + i // w) * W + x + i % w in self.sel_mask else EMPTY for i, c in enumerate(cells)]
+        return w, h, cells
 
     def copy(self):
         w, h, cells = self.selected_cells()
@@ -495,10 +535,8 @@ class Editor(QObject):
             self.floating = None
             self.end('Delete')
         elif self.selection and not self.locked():
-            x, y, w, h = self.selection
-            for yy in range(y, y + h):
-                for xx in range(x, x + w):
-                    self.put(xx, yy, EMPTY, raw=True)
+            for px, py in self._sel_points():
+                self.put(px, py, EMPTY, raw=True)
             self.end('Delete')
         self.stateChanged.emit()
 
@@ -539,11 +577,96 @@ class Editor(QObject):
         if not self.selection:
             self.message.emit('No selection')
             return
-        x, y, w, h = self.selection
-        for yy in range(y, y + h):
-            for xx in range(x, x + w):
-                self.put(xx, yy)
+        for px, py in self._sel_points():
+            self.put(px, py)
         self.end('Fill Selection')
+
+    def pattern_fill(self):
+        """Tile the clipboard over the selection, anchored at its top-left."""
+        if not self.selection or not self.clipboard or self.locked():
+            self.message.emit('Needs a selection and something copied')
+            return
+        cw, ch, cells = self.clipboard
+        x0, y0 = self.selection[:2]
+        for px, py in self._sel_points():
+            self.put(px, py, cells[(py - y0) % ch * cw + (px - x0) % cw], raw=True)
+        self.end('Pattern Fill')
+
+    def region_fill(self, cells_at):
+        """Paint {index: cell} onto the current layer in one undo step."""
+        W = self.doc.w
+        for i, c in cells_at.items():
+            self.put(i % W, i // W, c)
+        self.end('Fill')
+
+    def snap(self, x, y):
+        """Pull a point onto a guide within one cell."""
+        for g in self.doc.guides:
+            if g['axis'] == 'v' and abs(x - g['pos']) <= 1:
+                x = g['pos']
+            elif g['axis'] == 'h' and abs(y - g['pos']) <= 1:
+                y = g['pos']
+        return x, y
+
+    def set_guides(self, guides, text='Guides'):
+        self.doc_op(text, lambda d: setattr(d, 'guides', guides))
+
+    def rotate(self, cw):
+        f = self._float_selection()
+        if f:
+            w, h = f['w'], f['h']
+            f['w'], f['h'], f['cells'] = draw.rotate_cells(f['cells'], w, h, cw)
+            f['x'] += (w - h) // 2  # keep the centre
+            f['y'] += (h - w) // 2
+            self.stateChanged.emit()
+
+    def scale(self, pct):
+        f = self._float_selection()
+        if f:
+            f['w'], f['h'], f['cells'] = draw.scale_cells(f['cells'], f['w'], f['h'], max(50, min(400, pct)))
+            self.stateChanged.emit()
+
+    def _float_selection(self):
+        if not self.floating:
+            self.lift_selection()
+        if not self.floating:
+            self.message.emit('Select something first')
+        return self.floating
+
+    def use_as_brush(self):
+        if not (self.floating or self.selection):
+            self.message.emit('Select something first')
+            return
+        self.brush_cells = self.selected_cells()
+        self.stateChanged.emit()
+
+    def clear_brush(self):
+        self.brush_cells = None
+        self.stateChanged.emit()
+
+    def replace(self, find, repl, scope='layer'):
+        """Replace cells matching `find` with `repl` ((ch, fg, bg), ... = any/unchanged) in one undo step.
+        scope: layer | layers (this frame) | frames. Returns the number of cells changed."""
+        self.flush()
+        fis = range(len(self.doc.frames)) if scope == 'frames' else [self.frame]
+        lis = [self.layer] if scope == 'layer' else [i for i, l in enumerate(self.doc.layers) if not l.locked]
+        new = {}
+        n = 0
+        for fi in fis:
+            for li in lis:
+                g = self.doc.frames[fi].grids[li]
+                cells = draw.replace_cells(g.cells, find, repl)
+                k = sum(a != b for a, b in zip(g.cells, cells))
+                if k:
+                    new[fi, li] = Grid(g.w, g.h, cells)
+                    n += k
+
+        def fn(d):
+            for (fi, li), g in new.items():  # new Grid objects: DocCommand snapshots hold the old ones
+                d.frames[fi].grids[li] = g
+        if n:
+            self.doc_op('Replace', fn)
+        return n
 
     def crop_to_selection(self):
         if not self.selection:

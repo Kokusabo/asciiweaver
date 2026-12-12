@@ -1,5 +1,6 @@
 """Dialogs: New/Resize, Text Box, Shortcuts, Transcribe, Banner."""
 import os
+import re
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence
@@ -576,3 +577,64 @@ class TweenDialog(QDialog):
     def params(self):
         return dict(layer=self.layer.currentIndex(), start=self.start.value() - 1, n=self.count.value(),
                     effect=self.effect.currentText(), dx=self.dx.value(), dy=self.dy.value(), edge=self.edge.currentText())
+
+
+def parse_color(t, blank=...):
+    """'' -> blank, 'none' -> None (default color), '#rrggbb' -> int."""
+    t = t.strip().lower()
+    if not t:
+        return blank
+    if t == 'none':
+        return None
+    if re.fullmatch(r'#[0-9a-f]{6}', t):
+        return int(t[1:], 16)
+    raise ValueError(f'bad color {t!r}: use #rrggbb or none')
+
+
+class ReplaceDialog(QDialog):
+    """Find a char and/or colors and replace them. Blank find fields match anything, blank replacements change nothing."""
+
+    def __init__(self, parent, ch='', fg='', bg=''):
+        super().__init__(parent)
+        self.setWindowTitle('Replace')
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.f = [QLineEdit(ch), QLineEdit(fg), QLineEdit(bg)]
+        self.r = [QLineEdit(), QLineEdit(), QLineEdit()]
+        for e in (self.f[0], self.r[0]):
+            e.setMaxLength(1)
+        for e in self.f[1:] + self.r[1:]:
+            e.setPlaceholderText('#rrggbb or none')
+        for label, a, b in (('Char', self.f[0], self.r[0]), ('Foreground', self.f[1], self.r[1]), ('Background', self.f[2], self.r[2])):
+            form.addRow(label, row_of(a, QLabel('→'), b))
+        self.scope = QComboBox()
+        for label, v in (('This layer', 'layer'), ('All layers (this frame)', 'layers'), ('All frames', 'frames')):
+            self.scope.addItem(label, v)
+        form.addRow('In', self.scope)
+        lay.addLayout(form)
+        self.err = QLabel()
+        lay.addWidget(self.err)
+        ok_cancel(self, lay)
+
+    def accept(self):
+        try:
+            self.values()
+        except ValueError as e:
+            self.err.setText(str(e))
+            return
+        super().accept()
+
+    def values(self):
+        """(find, repl, scope) as draw.replace_cells wants them."""
+        find = (self.f[0].text() or ..., parse_color(self.f[1].text()), parse_color(self.f[2].text()))
+        repl = (self.r[0].text() or ..., parse_color(self.r[1].text()), parse_color(self.r[2].text()))
+        return find, repl, self.scope.currentData()
+
+
+def row_of(*widgets):
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    for x in widgets:
+        lay.addWidget(x)
+    return w
