@@ -158,6 +158,8 @@ TOPICS = {
         'Example, the eye demo: WHEN the mouse moves, DO look_at on the layer PupilL. The pupil slides toward your cursor, '
         'but never farther than 2 cells, so it stays inside the eye. A timer rule plays the frame tag "blink" every 3.5 '
         'seconds, and a click rule shows or hides the speech bubble layer.\n\n'
+        'To show a layer only while the mouse is over an area, use two rules: "mouse enters -> show" and "mouse leaves -> hide" '
+        'on the same area. Showing a layer that is already visible changes nothing, so hide it first (eye icon in Layers).\n\n'
         'Rules only run in Interactive Play (F5) and in the interactive exports. Your drawing is never changed by playing.'),
     'Layers': (
         'Layers are transparent sheets stacked on top of each other. Draw the background on one, a character on another, '

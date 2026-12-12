@@ -4,10 +4,10 @@ import math
 
 from .model import Frame, Layer, composite, is_opaque
 
-TRIGGERS = ('start', 'timer', 'mouse_move', 'hover', 'click', 'key')
+TRIGGERS = ('start', 'timer', 'mouse_move', 'hover', 'leave', 'click', 'key')
 ACTIONS = ('look_at', 'follow', 'play_tag', 'show_layer', 'hide_layer', 'toggle_layer', 'set_text', 'goto_frame')
 MAX_RULES = 200
-LABELS = {'start': 'start', 'timer': 'timer', 'mouse_move': 'the mouse moves', 'hover': 'hovering', 'click': 'clicking',
+LABELS = {'start': 'start', 'timer': 'timer', 'mouse_move': 'the mouse moves', 'hover': 'hovering', 'leave': 'leaving', 'click': 'clicking',
           'key': 'a key is pressed'}
 
 
@@ -21,7 +21,7 @@ def explain(r):
     ms = p.get('ms', 1000)
     area = f'the region at ({p.get("x", 0)},{p.get("y", 0)}) sized {p.get("w", 1)}x{p.get("h", 1)}'
     when = {'start': 'play starts', 'timer': f'every {ms / 1000:g} seconds', 'mouse_move': 'the mouse moves',
-            'hover': f'the mouse enters {area}', 'click': f'you click {area}',
+            'hover': f'the mouse enters {area}', 'leave': f'the mouse leaves {area}', 'click': f'you click {area}',
             'key': f'you press "{p.get("key", "")}"'}.get(r['trigger'], r['trigger'])
     what = {'look_at': f'the layer {t} looks at the cursor (up to {p.get("radius", 2)} cells)' if not p.get('tag')
             else f'the layer {t} shows the frame of tag "{p["tag"]}" that faces the cursor',
@@ -56,9 +56,9 @@ class Runtime:
             p, t = r.get('params', {}), r['trigger']
             if t == 'mouse_move' and kind == 'move':
                 self._do(r)
-            elif t == 'hover' and kind == 'move':
+            elif t in ('hover', 'leave') and kind == 'move':
                 inside = self._hit(p)
-                if inside and not self.inside[i]:
+                if inside != self.inside[i] and inside == (t == 'hover'):  # a transition into the wanted state
                     self._do(r)
                 self.inside[i] = inside
             elif t == 'click' and kind == 'click' and self._hit(p):

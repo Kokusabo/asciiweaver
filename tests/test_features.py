@@ -20,7 +20,7 @@ os.environ['XDG_DATA_HOME'] = os.path.join(_TMP, 'data')
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from PIL import Image
-from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QFont, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButton, QTableWidgetItem
@@ -1554,7 +1554,7 @@ class TestB5(Base):
 
     def edit_with(self, method, rule=None):
         with mock.patch.object(panels.RuleDialog, 'exec', lambda s: 1), mock.patch.object(panels.RuleDialog, 'sync', lambda s: None), \
-                mock.patch.object(panels.RuleDialog, 'rule', lambda s: rule):
+                mock.patch.object(panels.RuleDialog, 'rules', lambda s: [rule] if rule else None):
             getattr(self.panel(), method)()
 
     def test_rule_dialog_values(self):
@@ -1587,34 +1587,73 @@ class TestB5(Base):
         d.trigger.setCurrentIndex(d.trigger.findData('hover'))
         return d
 
-    def test_pick_fills_region_without_undo(self):
-        d, undo = self.hover_dialog(), self.ed.undo_group.activeStack().index()
+    def test_hover_pair_and_visibility_warning(self):
+        d = self.hover_dialog()
         d.show()
-        d.pick(['x', 'y', 'w', 'h'])
-        self.assertTrue(d.isHidden())
-        self.assertEqual(self.c.rule_hl, [(0, 0, 4, 3)])
-        self.drag((5, 4), (2, 6))
-        self.assertTrue(d.isVisible())
+        d.action.setCurrentIndex(d.action.findData('show_layer'))
+        self.assertTrue(d.pair_box.isChecked() and d.pair_box.isVisible())
+        self.assertIn('already visible', d.warn.text())
+        rs = d.rules()
+        self.assertEqual([(r['trigger'], r['action']) for r in rs], [('hover', 'show_layer'), ('leave', 'hide_layer')])
+        self.assertEqual(rs[0]['params'], rs[1]['params'])
+        d.pair_box.setChecked(False)
+        self.assertEqual(len(d.rules()), 1)
+        d.action.setCurrentIndex(d.action.findData('hide_layer'))
+        self.assertEqual(d.warn.text(), '')
+        self.ed.doc.layers[0].visible = False
+        d2 = self.hover_dialog()
+        d2.action.setCurrentIndex(d2.action.findData('hide_layer'))
+        self.assertIn('already hidden', d2.warn.text())
+        d.action.setCurrentIndex(d.action.findData('toggle_layer'))
+        self.assertTrue(d.pair_box.isHidden())
+        d.close()
+        self.ed.doc.layers[0].visible = True
+        d3 = self.hover_dialog()
+        d3.action.setCurrentIndex(d3.action.findData('hide_layer'))
+        with mock.patch.object(panels.RuleDialog, 'exec', lambda s: 1), mock.patch.object(panels.RuleDialog, 'rules', lambda s, rs=d3.rules(): rs):
+            self.panel().add()
+        self.assertEqual([r['trigger'] for r in self.ed.doc.rules], ['hover', 'leave'])
+
+    def ask_picking(self, keys, act, trigger='hover'):
+        """Drive RulesPanel.ask with a fake exec: first call picks, second accepts. act runs while the canvas waits for the pick."""
+        seen = []
+
+        def fake_exec(d):
+            seen.append(d)
+            if len(seen) == 1:
+                d.trigger.setCurrentIndex(d.trigger.findData(trigger))
+                d.pick(keys)
+                return d.result()
+            d.accept()
+            return 1
+        QTimer.singleShot(50, lambda: act(seen[0]))
+        with mock.patch.object(panels.RuleDialog, 'exec', fake_exec):
+            return self.panel().ask(), seen[0]
+
+    def test_pick_fills_region_without_undo(self):
+        undo = self.ed.undo_group.activeStack().index()
+
+        def act(d):
+            self.assertEqual(self.c.rule_hl, [(0, 0, 4, 3)])  # outline stays while picking
+            self.assertIsNotNone(self.c.pick)
+            self.drag((5, 4), (2, 6))
+        rs, d = self.ask_picking(['x', 'y', 'w', 'h'], act)
         self.assertEqual([d.w[k].value() for k in 'xywh'], [2, 4, 4, 3])
-        self.assertEqual(d.rule()['params'], {'x': 2, 'y': 4, 'w': 4, 'h': 3, 'radius': 2})
+        self.assertEqual(rs[0]['params'], {'x': 2, 'y': 4, 'w': 4, 'h': 3, 'radius': 2})
+        self.assertEqual(rs[0]['trigger'], 'hover')                   # other fields survive the round trip
         self.assertIsNone(self.c.pick)
         self.assertEqual(self.ed.undo_group.activeStack().index(), undo)
-        self.assertFalse(self.ed.dirty if hasattr(self.ed, 'dirty') else False)
-        d.pick(['tx', 'ty'])
-        self.drag((7, 8), (9, 9))
+        rs, d = self.ask_picking(['tx', 'ty'], lambda d: self.drag((7, 8), (9, 9)))
         self.assertEqual((d.w['tx'].value(), d.w['ty'].value()), (9, 9))
-        d.close()
         self.assertEqual(self.c.rule_hl, [])
 
     def test_pick_escape_cancels(self):
-        d = self.hover_dialog()
-        d.show()
-        d.pick(['x', 'y', 'w', 'h'])
-        QTest.mousePress(self.c, Qt.LeftButton, Qt.NoModifier, QPoint(50, 50))
-        QTest.keyClick(self.c, Qt.Key_Escape)
+        def act(d):
+            QTest.mousePress(self.c, Qt.LeftButton, Qt.NoModifier, QPoint(50, 50))
+            QTest.keyClick(self.c, Qt.Key_Escape)
+        rs, d = self.ask_picking(['x', 'y', 'w', 'h'], act)
         self.assertIsNone(self.c.pick)
-        self.assertTrue(d.isVisible())
-        self.assertEqual(d.rule()['params'], {'x': 0, 'y': 0, 'w': 4, 'h': 3, 'radius': 2})
+        self.assertEqual(rs[0]['params'], {'x': 0, 'y': 0, 'w': 4, 'h': 3, 'radius': 2})
         d.close()
 
     def test_rule_prefill_and_hidden_fields(self):

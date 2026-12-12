@@ -774,6 +774,26 @@ class TestInteract(unittest.TestCase):
         self.assertEqual(x_after(0.5, 2), 16)  # eases in: offset 4, then 6
         self.assertEqual(x_after(1, 3), 10)    # full lag: never moves
 
+    def test_leave_trigger(self):
+        d = mk([rule('hover', 'show_layer', 'Pupil', x=2, y=2, w=3, h=3), rule('leave', 'hide_layer', 'Pupil', x=2, y=2, w=3, h=3),
+                rule('leave', 'toggle_layer', 'Back', x=10, y=0, w=2, h=2)])
+        d.layers[1].visible = False
+        rt = interact.Runtime(d)
+        on = lambda: tuple(rt.vis)
+        rt.event('move', x=0, y=0)
+        self.assertEqual(on(), (True, False))           # never inside: leave does not fire
+        rt.event('move', x=3, y=3)
+        self.assertEqual(on(), (True, True))
+        rt.event('move', x=4, y=4)
+        self.assertEqual(on(), (True, True))
+        rt.event('move', x=9, y=9)
+        self.assertEqual(on(), (True, False))
+        rt.event('move', x=10, y=1)
+        rt.event('move', x=0, y=0)
+        self.assertEqual(on(), (False, False))          # second leave rule fired on its own area
+        self.assertIn('leaves', interact.explain(d.rules[1]))
+        fileio.doc_from_dict(dict(fileio.doc_to_dict(d), rules=d.rules))
+
     def test_hover_click_hit_tests(self):
         d = mk([rule('hover', 'toggle_layer', 'Back', x=2, y=2, w=3, h=3), rule('click', 'toggle_layer', 'Pupil', x=10, y=0, w=2, h=2)])
         rt = interact.Runtime(d)
@@ -933,7 +953,8 @@ class TestInteract(unittest.TestCase):
         d = mk([rule('mouse_move', 'look_at', 'Pupil', radius=2), rule('mouse_move', 'follow', 'Back', lag=0.25),
                 rule('hover', 'toggle_layer', 'Back', x=2, y=2, w=3, h=3), rule('click', 'set_text', 'Back', x=0, y=0, w=20, h=11, tx=2, ty=2, text='hi'),
                 rule('key', 'play_tag', key='p', tag='pp'), rule('timer', 'toggle_layer', 'Pupil', ms=250),
-                rule('start', 'show_layer', 'Back'), rule('key', 'goto_frame', key='g', frame=1)], frames=4)
+                rule('start', 'show_layer', 'Back'), rule('key', 'goto_frame', key='g', frame=1),
+                rule('leave', 'toggle_layer', 'Pupil', x=2, y=2, w=3, h=3)], frames=4)
         d.tags = [Tag('pp', 0, 3, 'pingpong')]
         for i, f in enumerate(d.frames):
             f.grids[0].set(5, 5, (str(i), 0x112233, None if i % 2 else 0x445566))

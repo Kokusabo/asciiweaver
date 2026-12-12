@@ -813,17 +813,20 @@ def row_of(*widgets):
     return w
 
 
+PICK = 2  # RuleDialog result: the user pressed a Pick button
+
+
 class RuleDialog(QDialog):
     """Pick a trigger, an action and a target. Only the settings that apply are shown; coordinates can be dragged on the canvas."""
     RECT = ['x', 'y', 'w', 'h']
-    SHOWN = {'timer': ['ms'], 'hover': RECT, 'click': RECT, 'key': ['key'], 'look_at': ['radius', 'tag'],
+    SHOWN = {'timer': ['ms'], 'hover': RECT, 'leave': RECT, 'click': RECT, 'key': ['key'], 'look_at': ['radius', 'tag'],
              'follow': ['lag'], 'play_tag': ['tag'], 'set_text': ['tx', 'ty', 'text'], 'goto_frame': ['frame']}
     NEEDS_TARGET = {'look_at', 'follow', 'show_layer', 'hide_layer', 'toggle_layer', 'set_text'}
     LABELS = {'ms': 'Every (ms)', 'x': 'Region X', 'y': 'Region Y', 'w': 'Region width', 'h': 'Region height', 'key': 'Key',
               'radius': 'Max radius (cells)', 'tag': 'Frame tag', 'lag': 'Lag (0-1)', 'tx': 'Text X', 'ty': 'Text Y',
               'text': 'Text', 'frame': 'Frame'}
     TRIGGER_NAMES = {'start': '▶  Play starts', 'timer': '⏱  Every few seconds', 'mouse_move': '↗  Mouse moves',
-                     'hover': '◎  Mouse enters an area', 'click': '⊹  You click an area', 'key': '⌨  You press a key'}
+                     'hover': '◎  Mouse enters an area', 'leave': '◌  Mouse leaves an area', 'click': '⊹  You click an area', 'key': '⌨  You press a key'}
     ACTION_NAMES = {'look_at': '◉  Look at the cursor', 'follow': '➤  Follow the cursor', 'play_tag': '▶  Play a frame tag',
                     'show_layer': '☀  Show a layer', 'hide_layer': '☾  Hide a layer', 'toggle_layer': '⇄  Toggle a layer',
                     'set_text': 'T  Show some text', 'goto_frame': '⏭  Jump to a frame'}
@@ -837,6 +840,7 @@ class RuleDialog(QDialog):
         f = self.font()
         f.setPointSize(f.pointSize() + 2)
         self.setFont(f)
+        self.new = rule is None
         rule = rule or {'trigger': 'mouse_move', 'action': 'look_at', 'target': '', 'params': {}}
         p = dict(zip(self.RECT, sel)) if sel else {}  # the selection pre-fills the region
         p.update(rule.get('params', {}))
@@ -909,6 +913,15 @@ class RuleDialog(QDialog):
                 cell = row_of(w, b)
             (when if k in ('ms', 'key', *self.RECT) else on if k == 'tag' else do).addRow(lab, cell)
             self.rows[k] = (lab, cell)
+        self.warn = QLabel()
+        self.warn.setObjectName('hint')
+        self.warn.setWordWrap(True)
+        lay.addWidget(self.warn)
+        self.pair_box = QCheckBox('Also add the matching "mouse leaves" rule that undoes it')
+        self.pair_box.setChecked(True)
+        self.pair_box.setVisible(False)
+        lay.addWidget(self.pair_box)
+        self.vis = {l.name: l.visible for l in doc.layers}
         lay.addStretch()
         ok_cancel(self, lay)
         self.trigger.currentIndexChanged.connect(self.sync)
@@ -917,7 +930,7 @@ class RuleDialog(QDialog):
             for sig in ('currentTextChanged', 'valueChanged', 'textChanged'):
                 if hasattr(w, sig):
                     getattr(w, sig).connect(self.sync)
-        self.finished.connect(lambda _: self.highlight([]))
+        self.finished.connect(lambda res: res == PICK or self.highlight([]))
         self.sync()
 
     def shown(self):
@@ -932,8 +945,16 @@ class RuleDialog(QDialog):
         for w in self.target_row:
             w.setVisible(needs)
         self.sections[2].setVisible(needs or 'tag' in shown)
-        self.preview.setText(interact.explain(self.rule()))
-        p = self.rule()['params']
+        r = self.rule()
+        self.preview.setText(interact.explain(r))
+        v = self.vis.get(r['target'])
+        a = r['action']
+        self.warn.setText('This layer is already visible, so showing it changes nothing. Hide it first (eye icon in Layers) or use Toggle.'
+                          if a == 'show_layer' and v else
+                          'This layer is already hidden, so hiding it changes nothing. Show it first (eye icon in Layers) or use Toggle.'
+                          if a == 'hide_layer' and v is False else '')
+        self.pair_box.setVisible(self.new and r['trigger'] == 'hover' and a in ('show_layer', 'hide_layer'))
+        p = r['params']
         self.highlight(([(p['x'], p['y'], p['w'], p['h'])] if 'x' in p else []) +
                        ([(p['tx'], p['ty'], max(1, len(p.get('text', ''))), 1)] if 'tx' in p else []))
 
@@ -943,16 +964,17 @@ class RuleDialog(QDialog):
             self.canvas.update()
 
     def pick(self, keys):
-        """Collapse like Excel's range picker: hide, let the canvas collect a drag, then come back filled in."""
-        QWidget.setVisible(self, False)  # QDialog.hide() would end exec()
-        self.canvas.start_pick(len(keys) == 2, lambda r: self.picked(keys, r))
+        """Close with PICK; RulesPanel.ask() runs the canvas pick, then exec()s this same dialog again with fields kept.
+        Hiding a modal dialog instead ends its exec() on X11, which lost the rule."""
+        self.pick_keys = keys
+        self.done(PICK)
 
-    def picked(self, keys, r):
-        for k, v in zip(keys, r or ()):
-            self.w[k].setValue(v)
-        QWidget.setVisible(self, True)
-        self.raise_()
-        self.activateWindow()
+    def rules(self):
+        """The rule, plus its matching 'leave' rule when the pair box is ticked."""
+        r = self.rule()
+        if self.pair_box.isHidden() or not self.pair_box.isChecked():
+            return [r]
+        return [r, dict(r, trigger='leave', action='hide_layer' if r['action'] == 'show_layer' else 'show_layer', params=dict(r['params']))]
 
     def rule(self):
         params = {}

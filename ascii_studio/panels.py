@@ -3,7 +3,7 @@ import os
 import unicodedata
 from dataclasses import fields
 
-from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDockWidget, QDoubleSpinBox, QFormLayout,
                                QFileDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComb
 
 from . import animate, draw, interact, palettes, particles, stamps
 from .canvas import GridView, qcolor, render_image
-from .dialogs import RuleDialog
+from .dialogs import PICK, RuleDialog
 from .model import ANSI16, XTERM256, Grid, Tag
 
 
@@ -1013,22 +1013,31 @@ class RulesPanel(QWidget):
 
     def ask(self, rule=None):
         dlg = RuleDialog(self.window(), self.ed.doc, rule, None if rule else self.ed.selection)
-        return dlg.rule() if dlg.exec() else None
+        while (res := dlg.exec()) == PICK:
+            loop = QEventLoop()
+
+            def got(r, keys=dlg.pick_keys):
+                for k, v in zip(keys, r or ()):
+                    dlg.w[k].setValue(v)
+                loop.quit()
+            dlg.canvas.start_pick(len(dlg.pick_keys) == 2, got)
+            loop.exec()
+        return dlg.rules() if res else None
 
     def add(self):
         if len(self.ed.doc.rules) >= interact.MAX_RULES:
             self.ed.message.emit('Too many rules')
             return
-        r = self.ask()
-        if r:
-            self.ed.doc_op('Add Rule', lambda d: d.rules.append(r))
+        rs = self.ask()
+        if rs:
+            self.ed.doc_op('Add Rule', lambda d: d.rules.extend(rs[:interact.MAX_RULES - len(d.rules)]))
             self.list.setCurrentRow(self.list.count() - 1)
 
     def edit(self):
         i = self.list.currentRow()
-        r = self.ask(self.ed.doc.rules[i]) if i >= 0 else None
-        if r:
-            self.ed.doc_op('Edit Rule', lambda d: d.rules.__setitem__(i, r))
+        rs = self.ask(self.ed.doc.rules[i]) if i >= 0 else None
+        if rs:
+            self.ed.doc_op('Edit Rule', lambda d: d.rules.__setitem__(i, rs[0]))
 
     def delete(self):
         i = self.list.currentRow()
