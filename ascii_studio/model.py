@@ -59,9 +59,20 @@ class Frame:
     grids: list = field(default_factory=list)  # one Grid per layer, same order as Document.layers
 
 
+@dataclass
+class Tag:
+    name: str
+    start: int
+    end: int
+    mode: str = 'loop'  # loop | pingpong
+
+
 class Document:
     def __init__(self, w=80, h=25):
         self.w, self.h = w, h
+        self.tags = []      # [Tag]
+        self.guides = []    # [{'axis': 'h'|'v', 'pos': int}]
+        self.emitters = []  # [particles.Emitter]
         self.layers = [Layer('Background')]
         self.frames = [Frame(100, [Grid(w, h)])]
 

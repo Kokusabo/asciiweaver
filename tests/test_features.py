@@ -28,7 +28,7 @@ app = QApplication.instance() or QApplication([])
 from ascii_studio import convert, fileio, panels, particles, theme, window
 from ascii_studio.canvas import GridView
 from ascii_studio.dialogs import BannerDialog, TranscribeDialog
-from ascii_studio.model import EMPTY, Document, Grid, composite
+from ascii_studio.model import EMPTY, Document, Grid, Tag, composite
 from ascii_studio.window import MainWindow
 
 SHIFT = Qt.ShiftModifier
@@ -555,6 +555,136 @@ class TestParticles(Base):
         self.assertEqual((len(self.ed.doc.layers), len(self.ed.doc.frames)), (1, 4))
 
 
+class TestAnimation(Base):
+    def setUp(self):
+        super().setUp()
+        for x, ch in enumerate('abc'):
+            self.put(x, 0, ch)
+        for _ in range(3):
+            self.ed.add_frame(duplicate=True)
+
+    def test_tags_undoable_and_drawn(self):
+        ed, tl = self.ed, self.w.timeline
+        tl._tag_dialog = lambda t=None: Tag('walk', 1, 2, 'pingpong')
+        tl.add_tag()
+        self.assertEqual(ed.doc.tags, [Tag('walk', 1, 2, 'pingpong')])
+        self.assertEqual(tl.tag.name(), 'walk')
+        self.assertEqual(tl.list.item(1).toolTip(), 'walk')
+        self.assertEqual(tl.list.item(0).toolTip(), '')
+        tl._tag_dialog = lambda t=None: Tag('run', 0, 3)
+        tl.edit_tag()
+        self.assertEqual(ed.doc.tags[0].name, 'run')
+        ed.undo.undo()
+        self.assertEqual(ed.doc.tags[0].name, 'walk')
+        tl.tag.setCurrentIndex(1)
+        tl.del_tag()
+        self.assertEqual(ed.doc.tags, [])
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.tags), 1)
+        ed.set_frame(3)
+        ed.delete_frame()  # the tag's end frame is still valid
+        ed.set_frame(2)
+        ed.delete_frame()
+        self.assertEqual((ed.doc.tags[0].start, ed.doc.tags[0].end), (1, 1))
+
+    def test_tag_dialog_values(self):
+        from ascii_studio.dialogs import TagDialog
+        d = TagDialog(self.w, 4, Tag('x', 0, 0))
+        d.start.setValue(3)
+        d.end.setValue(2)
+        d.name.setText(' hop ')
+        d.mode.setCurrentText('pingpong')
+        self.assertEqual(d.tag(), Tag('hop', 1, 2, 'pingpong'))
+
+    def test_timeline_plays_only_a_tag(self):
+        ed, tl = self.ed, self.w.timeline
+        ed.tag_op('t', lambda tags: tags.append(Tag('mid', 1, 2)))
+        tl.tag.setCurrentIndex(1)
+        ed.set_frame(0)
+        tl.toggle_play()
+        seen = [ed.frame]
+        for _ in range(4):
+            tl.tick()
+            seen.append(ed.frame)
+        tl.toggle_play()
+        self.assertEqual(seen, [1, 2, 1, 2, 1])
+        self.assertIsNone(tl.pos)
+
+    def test_preview_dock_plays_and_follows_edits(self):
+        ed = self.ed
+        pv = self.w.docks['preview']
+        self.assertTrue(pv.isFloating() and pv.isHidden())
+        pv.setFloating(False)  # a shown floating window outlives the test and steals focus from later ones
+        pv.show()
+        p = pv.widget()
+        self.assertTrue(p.timer.isActive())
+        ed.doc.frames[1].grids[0].set(0, 1, ('Z', None, None))
+        ed.changed.emit()
+        p.pos = 1
+        p.show_frame()
+        self.assertEqual(p.view.grid.rows()[1][0], 'Z')
+        ed.set_frame(0)
+        self.put(0, 2, 'E')  # edit while the preview keeps its own frame
+        self.assertEqual(p.view.grid.rows()[1][0], 'Z')
+        p.pos = 0
+        p.tick()
+        self.assertEqual(p.pos, 1)
+        p.toggle()
+        self.assertFalse(p.timer.isActive())
+        p.toggle()
+        ed.tag_op('t', lambda tags: tags.append(Tag('mid', 1, 2)))
+        p.tag.setCurrentIndex(1)
+        p.pingpong.setChecked(True)
+        self.assertEqual(p.seq(), [1, 2])
+        ed.tag_op('t', lambda tags: tags.__setitem__(0, Tag('mid', 0, 3, 'loop')))
+        self.assertEqual(p.seq(), [0, 1, 2, 3, 2, 1])
+
+    def test_tween_dialog_and_undo(self):
+        from ascii_studio.dialogs import TweenDialog
+        ed = self.ed
+        ed.set_frame(0)
+        dlg = TweenDialog(self.w, ed)
+        dlg.count.setValue(6)  # runs past the 4 frames: the animation grows
+        dlg.effect.setCurrentText('move')
+        dlg.dx.setValue(5)
+        self.assertTrue(dlg.rows['dx'][1].isVisibleTo(dlg) and not dlg.rows['edge'][1].isVisibleTo(dlg))
+        p = dlg.params()
+        self.assertEqual((p['start'], p['n'], p['dx']), (0, 6, 5))
+        with mock.patch.object(window.TweenDialog, 'exec', return_value=1), \
+                mock.patch.object(window.TweenDialog, 'params', return_value=dict(layer=0, start=0, n=6, effect='move', dx=5, dy=0, edge='left')):
+            self.w.tween()
+        self.assertEqual(len(ed.doc.frames), 6)
+        self.assertEqual(ed.doc.frames[5].grids[0].rows()[0][:8], '     abc')
+        ed.undo.undo()
+        self.assertEqual(len(ed.doc.frames), 4)
+        self.assertEqual(ed.doc.frames[0].grids[0].rows()[0][:3], 'abc')
+
+    def test_sheet_apng_and_tag_range_exports(self):
+        w, ed = self.w, self.ed
+        d = tmp()
+        ed.doc.frames[1].grids[0].set(0, 1, ('X', None, None))  # identical neighbours get merged by the encoders
+        ed.doc.frames[2].grids[0].set(0, 1, ('Z', None, None))
+        ed.doc.frames[3].grids[0].set(0, 1, ('Y', None, None))
+        ed.tag_op('t', lambda tags: tags.append(Tag('end', 2, 3)))
+        a = w.export('apng', os.path.join(d, 'a.png'), px=8, tag=None)
+        im = Image.open(a)
+        self.assertEqual((im.n_frames, im.info['loop']), (4, 0))
+        self.assertEqual(Image.open(w.export('apng', os.path.join(d, 'b.png'), px=8, tag='end')).n_frames, 2)
+        self.assertEqual(Image.open(w.export('gif', os.path.join(d, 'g.gif'), px=8, tag='end')).n_frames, 2)
+        one = Image.open(w.export('sheet', os.path.join(d, 's1.png'), px=8, columns=2, tag='end'))
+        full = Image.open(w.export('sheet', os.path.join(d, 's2.png'), px=8, columns=2, tag=None))
+        two = Image.open(w.export('sheet', os.path.join(d, 's3.png'), px=8, columns=1, tag=None))
+        cw, ch = full.width // 2, full.height // 2
+        self.assertEqual((one.width, one.height), (cw * 2, ch))
+        self.assertEqual((two.width, two.height), (cw, ch * 4))
+        w.export('player.html', os.path.join(d, 'p.html'), tag='end')
+        self.assertEqual(open(os.path.join(d, 'p.html')).read().count('[100, "'), 2)
+        w.export('py', os.path.join(d, 'p.py'), mode='16', tag='end')
+        self.assertEqual(open(os.path.join(d, 'p.py')).read().count('[100, "'), 2)
+        full_html = fileio.export_html_player(ed.doc)
+        self.assertEqual(full_html.count('[100, "'), 4)
+
+
 class TestExportsImports(Base):
     def setUp(self):
         super().setUp()
@@ -661,7 +791,7 @@ class TestThemesStartFont(Base):
         self.assertEqual((w.ed.doc.w, w.ed.doc.h), (120, 40))
         self.assertIsNot(w.stack.currentWidget(), w.start)
         self.assertFalse(w.start.logo.timer.isActive())
-        self.assertTrue(all(not d.isHidden() for d in w.docks.values()))
+        self.assertTrue(all(not d.isHidden() for n, d in w.docks.items() if n != 'preview'))
         w.by_name['Start Screen'].trigger()
         self.assertIs(w.stack.currentWidget(), w.start)
         for text, target, ret in (('Custom size', 'SizeDialog', 1), ('Banner text', 'BannerDialog', 1)):
@@ -817,6 +947,9 @@ class TestFuzz(unittest.TestCase):
         doc = Document(6, 3)
         doc.add_layer('two')
         doc.frames[0].grids[1].set(1, 1, ('x', 0xff0000, 0x00ff00))
+        doc.tags = [Tag('walk', 0, 0, 'pingpong')]
+        doc.guides = [{'axis': 'v', 'pos': 3}]
+        doc.emitters = [particles.preset('Fire', 6, 3)]
         p = os.path.join(self.d, 'v.astudio')
         fileio.save_astudio(doc, p)
         with open(p, 'rb') as f:

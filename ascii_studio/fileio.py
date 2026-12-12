@@ -1,13 +1,17 @@
 """Load/save and text-based import/export. No Qt. Every loader treats its input as untrusted."""
 import gzip
 import html
+import dataclasses
 import json
+import math
 import os
 import re
 import tempfile
 import zlib
 
-from .model import EMPTY, ANSI16, XTERM256, Document, Frame, Grid, Layer, composite, nearest, rgb
+from . import animate
+from .model import EMPTY, ANSI16, XTERM256, Document, Frame, Grid, Layer, Tag, composite, nearest, rgb
+from .particles import Emitter
 
 FORMAT = 'ascii-studio'
 MAX_DIM = 1000
@@ -15,6 +19,10 @@ MAX_LAYERS = 256
 MAX_FRAMES = 10000
 MAX_CELLS = 20_000_000
 MAX_BYTES = 256 * 1024 * 1024
+MAX_TAGS = 256
+MAX_GUIDES = 1000
+MAX_EMITTERS = 64
+MAX_OBJECTS = 10000
 
 
 def _check(cond, msg):
@@ -44,7 +52,10 @@ def _grid_to_dict(g):
 
 def doc_to_dict(doc):
     return {
-        'format': FORMAT, 'version': 1, 'width': doc.w, 'height': doc.h,
+        'format': FORMAT, 'version': 2, 'width': doc.w, 'height': doc.h,
+        'tags': [dataclasses.asdict(t) for t in doc.tags],
+        'guides': [dict(g) for g in doc.guides],
+        'emitters': [dataclasses.asdict(e) for e in doc.emitters],
         'layers': [{'name': l.name, 'visible': l.visible, 'locked': l.locked} for l in doc.layers],
         'frames': [{'duration': f.duration_ms, 'grids': [_grid_to_dict(g) for g in f.grids]} for f in doc.frames],
     }
@@ -69,13 +80,85 @@ def _grid_from_dict(d, w, h):
     n = w * h
     fg = _colors(d.get('fg'), n, 'fg')
     bg = _colors(d.get('bg'), n, 'bg')
+    objs = d.get('objects', [])  # shape objects were cut; the key stays reserved and validated
+    _check(isinstance(objs, list) and len(objs) <= MAX_OBJECTS and all(isinstance(o, dict) for o in objs), 'bad objects list')
     chars = ''.join(rows)
     return Grid(w, h, list(zip(chars, fg, bg)))
 
 
+def _num(lo, hi, integer=False):
+    def v(x, _doc=None):
+        ok = type(x) is int if integer else type(x) in (int, float) and math.isfinite(x)
+        _check(ok and lo <= x <= hi, f'value out of range {lo}..{hi}')
+        return x if integer else float(x)
+    return v
+
+
+def _str(maxlen, minlen=0):
+    def v(x, _doc=None):
+        _check(isinstance(x, str) and minlen <= len(x) <= maxlen and x.isprintable(), 'bad string')
+        return x
+    return v
+
+
+def _enum(*names):
+    def v(x, _doc=None):
+        _check(x in names, 'bad choice')
+        return x
+    return v
+
+
+def _list(cap, what, item):
+    def v(x, doc):
+        _check(isinstance(x, list) and len(x) <= cap, f'bad {what} list')
+        return [item(i, doc) for i in x]
+    return v
+
+
+def _fields(table, make, what):
+    """Item validator: a dict whose known keys each pass their validator; unknown keys are ignored."""
+    def v(d, doc):
+        _check(isinstance(d, dict), f'bad {what} entry')
+        return make(**{k: f(d[k], doc) for k, f in table.items() if k in d})
+    return v
+
+
+_COLOR = _num(0, 0xFFFFFF, True)
+_EMITTER = {
+    'name': _str(100), 'x': _num(-10000, 10000, True), 'y': _num(-10000, 10000, True),
+    'shape': _enum('point', 'line', 'area'), 'w': _num(0, 10000, True), 'h': _num(0, 10000, True),
+    'rate': _num(0, 1000), 'burst': _num(0, 5000, True), 'life': _num(0, 600), 'speed': _num(-1000, 1000),
+    'angle': _num(-3600, 3600), 'spread': _num(-720, 720), 'gravity': _num(-1000, 1000), 'wind': _num(-1000, 1000),
+    'drag': _num(0, 100), 'chars': _str(64), 'char_mode': _enum('age', 'random'),
+    'color_start': _COLOR, 'color_end': _COLOR, 'duration': _num(0, 3600),
+}
+
+
+def _tag(d, doc):
+    _check(isinstance(d, dict) and {'name', 'start', 'end'} <= d.keys(), 'tag needs name, start and end')
+    t = _fields({'name': _str(100, 1), 'start': _num(0, MAX_FRAMES, True), 'end': _num(0, MAX_FRAMES, True),
+                 'mode': _enum('loop', 'pingpong')}, Tag, 'tag')(d, doc)
+    _check(t.start <= t.end < len(doc.frames), 'tag range outside the frames')
+    return t
+
+
+def _guide(d, doc):
+    g = _fields({'axis': _enum('h', 'v'), 'pos': _num(0, MAX_DIM, True)}, dict, 'guide')(d, doc)
+    _check(set(g) == {'axis', 'pos'}, 'guide needs axis and pos')
+    return g
+
+
+# v2 top-level keys: validator(value, doc) -> value stored as doc.<key>. Extend this to add a key.
+_V2 = {
+    'tags': _list(MAX_TAGS, 'tag', _tag),
+    'guides': _list(MAX_GUIDES, 'guide', _guide),
+    'emitters': _list(MAX_EMITTERS, 'emitter', _fields(_EMITTER, Emitter, 'emitter')),
+}
+
+
 def doc_from_dict(d):
     _check(isinstance(d, dict) and d.get('format') == FORMAT, 'not an ASCII Studio file')
-    _check(d.get('version') == 1, f'unsupported file version: {d.get("version")!r}')
+    _check(d.get('version') in (1, 2), f'unsupported file version: {d.get("version")!r}')
     w, h = d.get('width'), d.get('height')
     _check(type(w) is int and type(h) is int and 1 <= w <= MAX_DIM and 1 <= h <= MAX_DIM,
            f'canvas size must be 1-{MAX_DIM}')
@@ -96,6 +179,10 @@ def doc_from_dict(d):
         grids = f.get('grids')
         _check(isinstance(grids, list) and len(grids) == len(layers), 'frame grid count does not match layers')
         doc.frames.append(Frame(dur, [_grid_from_dict(g, w, h) for g in grids]))
+    if d['version'] == 2:
+        for key, check in _V2.items():
+            if key in d:
+                setattr(doc, key, check(d[key], doc))
     return doc
 
 
@@ -296,8 +383,8 @@ def import_ansi(data):
 
 # ---- HTML / players / frames ----
 
-def frames_composited(doc):
-    return [(f.duration_ms, composite(doc.layers, f)) for f in doc.frames]
+def frames_composited(doc, rng=None):
+    return [(f.duration_ms, composite(doc.layers, f)) for f in animate.frames_in(doc, rng)]
 
 
 def _hex(c):
@@ -337,8 +424,8 @@ def export_html(grid, ink='#d0d0d0', paper='#1b1d21', title='ASCII Studio'):
     return _PAGE.format(title=html.escape(title), ink=ink, paper=paper, body='<pre>' + grid_html(grid) + '</pre>')
 
 
-def export_html_player(doc, ink='#d0d0d0', paper='#1b1d21', title='ASCII Studio animation'):
-    frames = [[d, grid_html(g)] for d, g in frames_composited(doc)]
+def export_html_player(doc, ink='#d0d0d0', paper='#1b1d21', title='ASCII Studio animation', rng=None):
+    frames = [[d, grid_html(g)] for d, g in frames_composited(doc, rng)]
     data = json.dumps(frames).replace('</', '<\\/')  # never let frame text close the script tag
     body = ('<pre id="s"></pre><button id="b">Pause</button>'
             '<script>const F=' + data + ';let i=0,on=true,t;const s=document.getElementById("s"),'
@@ -378,8 +465,8 @@ main()
 '''
 
 
-def export_player_py(doc, mode='truecolor'):
-    frames = [[d, export_ansi(g, mode).replace('\n', '\x1b[K\n')] for d, g in frames_composited(doc)]
+def export_player_py(doc, mode='truecolor', rng=None):
+    frames = [[d, export_ansi(g, mode).replace('\n', '\x1b[K\n')] for d, g in frames_composited(doc, rng)]
     return _PLAYER.format(data=repr(json.dumps(frames)))  # the file name stays out: it could inject code
 
 

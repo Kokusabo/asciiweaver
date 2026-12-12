@@ -5,8 +5,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from ascii_studio import convert, draw, fileio, particles
-from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, apply_diff, composite, diff, nearest, XTERM256
+from ascii_studio import animate, convert, draw, fileio, particles
+from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, Tag, apply_diff, composite, diff, nearest, XTERM256
 
 
 class TestModel(unittest.TestCase):
@@ -190,7 +190,7 @@ class TestFileIO(unittest.TestCase):
             'notgzip': b'hello world',
             'notjson': gzip.compress(b'{nope'),
             'wrongformat': variant(format='other'),
-            'version': variant(version=2),
+            'version': variant(version=3),
             'toobig': variant(width=5000),
             'zero': variant(height=0),
             'strwidth': variant(width='6'),
@@ -368,6 +368,160 @@ class TestParticles(unittest.TestCase):
         for _ in range(10):
             s.step()
         self.assertGreater(s.parts[0][1], 10.5)
+
+
+class TestFormatV2(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__('shutil').rmtree, self.tmp, True)
+
+    def doc(self):
+        doc = Document(8, 4)
+        doc.frames.append(Frame(80, [Grid(8, 4)]))
+        doc.tags = [Tag('walk', 0, 1, 'pingpong'), Tag('idle', 1, 1)]
+        doc.guides = [{'axis': 'h', 'pos': 2}, {'axis': 'v', 'pos': 5}]
+        doc.emitters = [particles.preset(n, 8, 4) for n in particles.PRESETS]
+        return doc
+
+    def save_load(self, doc):
+        path = os.path.join(self.tmp, 'a.astudio')
+        fileio.save_astudio(doc, path)
+        return fileio.load_astudio(path)
+
+    def test_round_trip_and_writer_version(self):
+        doc = self.doc()
+        self.assertEqual(fileio.doc_to_dict(doc)['version'], 2)
+        d2 = self.save_load(doc)
+        self.assertEqual((d2.tags, d2.guides, d2.emitters), (doc.tags, doc.guides, doc.emitters))
+
+    def test_v1_still_loads_and_ignores_v2_keys(self):
+        d = fileio.doc_to_dict(self.doc())
+        d['version'] = 1
+        doc = fileio.doc_from_dict(d)
+        self.assertEqual((doc.tags, doc.guides, doc.emitters), ([], [], []))
+        d = fileio.doc_to_dict(Document(3, 2))
+        for k in ('tags', 'guides', 'emitters'):
+            del d[k]
+        d['version'] = 2
+        self.assertEqual(fileio.doc_from_dict(d).tags, [])  # every v2 key is optional
+
+    def test_objects_validated_and_dropped(self):
+        d = fileio.doc_to_dict(Document(3, 2))
+        d['frames'][0]['grids'][0]['objects'] = [{'kind': 'box'}]
+        fileio.doc_from_dict(d)
+        for bad in ('x', [1], [{}] * 10001):
+            d['frames'][0]['grids'][0]['objects'] = bad
+            with self.assertRaises(ValueError):
+                fileio.doc_from_dict(d)
+
+    def test_bad_v2_fields_rejected(self):
+        import copy
+        good = fileio.doc_to_dict(self.doc())
+        nan, inf = float('nan'), float('inf')
+        bad = {
+            'tags': 'x', 'tag item': [5], 'tag name': [{'name': '', 'start': 0, 'end': 0}],
+            'tag name long': [{'name': 'x' * 101, 'start': 0, 'end': 0}], 'tag name ctrl': [{'name': 'a\x1b', 'start': 0, 'end': 0}],
+            'tag missing': [{'name': 'a', 'start': 0}], 'tag order': [{'name': 'a', 'start': 1, 'end': 0}],
+            'tag range': [{'name': 'a', 'start': 0, 'end': 2}], 'tag neg': [{'name': 'a', 'start': -1, 'end': 0}],
+            'tag float': [{'name': 'a', 'start': 0.5, 'end': 1}], 'tag bool': [{'name': 'a', 'start': True, 'end': 1}],
+            'tag mode': [{'name': 'a', 'start': 0, 'end': 1, 'mode': 'bounce'}],
+            'tag cap': [{'name': 'a', 'start': 0, 'end': 0}] * 257,
+            'guides': {}, 'guide axis': [{'axis': 'z', 'pos': 1}], 'guide pos': [{'axis': 'h', 'pos': 10 ** 9}],
+            'guide missing': [{'axis': 'h'}], 'guide cap': [{'axis': 'h', 'pos': 1}] * 1001,
+            'emitters': None, 'emitter item': ['x'], 'emitter cap': [{}] * 65,
+            'emitter shape': [{'shape': 'cone'}], 'emitter x': [{'x': 10 ** 9}], 'emitter x float': [{'x': 1.5}],
+            'emitter nan': [{'rate': nan}], 'emitter inf': [{'speed': inf}], 'emitter rate': [{'rate': 10 ** 6}],
+            'emitter color': [{'color_start': -1}], 'emitter color big': [{'color_end': 0x1000000}],
+            'emitter chars': [{'chars': 'x' * 65}], 'emitter ctrl': [{'chars': '\x00'}], 'emitter str': [{'name': 5}],
+            'emitter bool': [{'burst': True}], 'emitter burst': [{'burst': 10 ** 9}], 'emitter mode': [{'char_mode': 'x'}],
+        }
+        for name, v in bad.items():
+            d = copy.deepcopy(good)
+            d['tags' if name.startswith('tag') else 'guides' if name.startswith('guide') else 'emitters'] = v
+            with self.subTest(name), self.assertRaises(ValueError):
+                fileio.doc_from_dict(d)
+
+    def test_random_v2_damage_only_raises_value_error(self):
+        import copy
+        rng = random.Random(7)
+        good = fileio.doc_to_dict(self.doc())
+        junk = [None, -1, 10 ** 12, 'zz', [], {}, 1.5, True, [1, 2], 'x' * 500, float('nan')]
+        for _ in range(400):
+            d = copy.deepcopy(good)
+            node = d[rng.choice(['tags', 'guides', 'emitters'])]
+            while isinstance(node, (dict, list)) and node:
+                k = rng.choice(list(node) if isinstance(node, dict) else range(len(node)))
+                if isinstance(node[k], (dict, list)) and rng.random() < 0.6:
+                    node = node[k]
+                else:
+                    node[k] = rng.choice(junk)
+                    break
+            try:
+                fileio.doc_from_dict(d)
+            except ValueError:
+                pass
+
+
+class TestAnimate(unittest.TestCase):
+    def grid(self):
+        g = Grid(6, 2)
+        for x, ch in enumerate('ab c'):
+            g.set(x, 0, (ch, 0xff0000 if ch == 'a' else None, None))
+        g.set(1, 1, ('d', None, None))
+        return g
+
+    def test_move(self):
+        out = animate.tween(self.grid(), 'move', 3, dx=2, dy=1)
+        self.assertEqual([g.rows() for g in out], [self.grid().rows(), [' ab c ', '  d   '], ['      ', '  ab c']])
+        self.assertEqual(out[2].rows()[0], '      ')  # last frame is dx,dy: row 0 moved down out of view
+        self.assertEqual(out[2].rows()[1][2:4], 'ab')
+
+    def test_slide_in_and_out(self):
+        g = self.grid()
+        s_in = animate.tween(g, 'slide in', 4, edge='left')
+        self.assertEqual(s_in[-1].cells, g.cells)
+        self.assertTrue(all(c[0] == ' ' for c in s_in[0].cells))
+        s_out = animate.tween(g, 'slide out', 4, edge='bottom')
+        self.assertEqual(s_out[0].cells, g.cells)
+        self.assertTrue(all(c[0] == ' ' for c in s_out[-1].cells))
+        for edge in animate.EDGES:
+            self.assertEqual(len(animate.tween(g, 'slide in', 5, edge=edge)), 5)
+        with self.assertRaises(ValueError):
+            animate.tween(g, 'slide in', 3, edge='up')
+
+    def test_fade(self):
+        g = self.grid()
+        out = animate.tween(g, 'fade', 3, ink=0xffffff, paper=0x000000)
+        self.assertEqual(out[0].cells, [(c[0], 0xffffff if c[0] != ' ' and c[1] is None else c[1], c[2]) if c[0] != ' ' else c for c in g.cells])
+        self.assertEqual(out[1].get(0, 0)[1], 0x800000)  # red halfway to black
+        self.assertTrue(all(c == (' ', None, None) for c in out[2].cells))
+
+    def test_typewriter_reading_order(self):
+        out = animate.tween(self.grid(), 'typewriter', 5)  # 4 non-space cells: a b c d
+        self.assertEqual([''.join(g.rows()).replace(' ', '') for g in out], ['', 'a', 'ab', 'abc', 'abcd'])
+
+    def test_bad_arguments(self):
+        with self.assertRaises(ValueError):
+            animate.tween(self.grid(), 'spin', 3)
+        with self.assertRaises(ValueError):
+            animate.tween(self.grid(), 'move', 0)
+
+    def test_sequence_and_ranges(self):
+        self.assertEqual(animate.sequence(2, 5), [2, 3, 4, 5])
+        self.assertEqual(animate.sequence(2, 5, True), [2, 3, 4, 5, 4, 3])
+        self.assertEqual(animate.sequence(3, 3, True), [3])
+        self.assertEqual(animate.sequence(0, 1, True), [0, 1])
+        doc = Document(3, 2)
+        doc.frames += [Frame(100, [Grid(3, 2)]) for _ in range(3)]
+        doc.tags = [Tag('a', 1, 2, 'pingpong')]
+        self.assertEqual(animate.tag_sequence(doc, 'a'), [1, 2])
+        self.assertEqual(animate.tag_sequence(doc, None, True), [0, 1, 2, 3, 2, 1])
+        self.assertEqual(animate.tag_sequence(doc, 'gone'), [0, 1, 2, 3])
+        self.assertEqual(len(animate.frames_in(doc, (1, 2))), 2)
+        for bad in ((2, 1), (-1, 2), (0, 9), ('a', 1)):
+            with self.assertRaises(ValueError):
+                animate.frames_in(doc, bad)
 
 
 class TestExports(unittest.TestCase):

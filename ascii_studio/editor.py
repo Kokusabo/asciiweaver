@@ -5,8 +5,8 @@ import uuid
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QUndoCommand, QUndoGroup, QUndoStack
 
-from . import draw, particles
-from .model import EMPTY, Document, Frame, Grid, Layer, apply_diff, composite, diff, is_opaque
+from . import animate, draw, particles
+from .model import EMPTY, Document, Frame, Grid, Layer, Tag, apply_diff, composite, diff, is_opaque
 
 
 class CellsCommand(QUndoCommand):
@@ -58,9 +58,9 @@ class Session:
         self.frame = self.layer = 0
         self.selection = None   # (x, y, w, h)
         self.floating = None    # dict(x, y, w, h, cells, label)
-        # shortcut: emitters live in the session, not the .astudio file; add them to the format if users want them saved
-        self.emitters = []
         self.emitter_index = -1
+
+    emitters = property(lambda self: self.doc.emitters)  # saved with the document
 
 
 def _per_session(name):
@@ -219,18 +219,22 @@ class Editor(QObject):
 
     def snapshot(self):
         d = self.doc
-        return (d.w, d.h, [copy.copy(l) for l in d.layers], [(f.duration_ms, list(f.grids)) for f in d.frames])
+        return (d.w, d.h, [copy.copy(l) for l in d.layers], [(f.duration_ms, list(f.grids)) for f in d.frames],
+                [copy.copy(t) for t in d.tags])
 
     def _restore(self, s):
-        w, h, layers, frames = s
+        w, h, layers, frames, tags = s
         self.doc.w, self.doc.h = w, h
         self.doc.layers = [copy.copy(l) for l in layers]
         self.doc.frames = [Frame(dur, list(gs)) for dur, gs in frames]
+        self.doc.tags = [copy.copy(t) for t in tags]
         self._clamp()
         self.structureChanged.emit()
         self.changed.emit()
 
     def _clamp(self):
+        n = len(self.doc.frames)  # frame deletes can strand tags
+        self.doc.tags = [Tag(t.name, t.start, min(t.end, n - 1), t.mode) for t in self.doc.tags if t.start < n]
         self.frame = max(0, min(self.frame, len(self.doc.frames) - 1))
         self.layer = max(0, min(self.layer, len(self.doc.layers) - 1))
         if self.selection:
@@ -399,6 +403,25 @@ class Editor(QObject):
                 f.duration_ms = max(10, round(1000 / fps))
             self.layer = li
         self.doc_op(f'Bake Particles ({n} frames)', fn)
+
+    # tags
+    def tag_op(self, text, fn):
+        self.doc_op(text, lambda d: fn(d.tags))
+
+    def tween(self, layer, start, n, effect, **kw):
+        """Overwrite frames start..start+n-1 of one layer with a tween of its cel at `start`."""
+        if self.doc.layers[layer].locked:
+            self.message.emit('Layer is locked')
+            return
+        out = animate.tween(self.doc.frames[start].grids[layer], effect, n, ink=kw.pop('ink', 0xd0d0d0), **kw)
+
+        def fn(d):
+            while len(d.frames) < start + n:
+                last = d.frames[-1]
+                d.frames.append(Frame(last.duration_ms, [g.copy() for g in last.grids]))
+            for k, g in enumerate(out):
+                d.frames[start + k].grids[layer] = g  # new Grid objects: DocCommand snapshots hold the old ones
+        self.doc_op(f'Tween ({effect})', fn)
 
     def resize(self, w, h, ox=0, oy=0):
         self.doc_op('Resize Canvas', lambda d: d.resize(w, h, ox, oy))

@@ -8,9 +8,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComb
                                QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QVBoxLayout, QWidget)
 
-from . import draw, particles
-from .canvas import qcolor, render_image
-from .model import ANSI16, XTERM256
+from . import animate, draw, particles
+from .canvas import GridView, qcolor, render_image
+from .model import ANSI16, XTERM256, Tag
 
 
 def dock(title, name, widget):
@@ -345,6 +345,35 @@ class LayersPanel(QWidget):
             self.ed.set_layer_attr(self.ed.layer, name=name.strip()[:200])
 
 
+TAG_COLORS = [0x3a7bd5, 0xd5733a, 0x3aa86b, 0xb03ad5, 0xd5c13a, 0xd53a63]
+
+
+def tag_color(i):
+    return QColor(TAG_COLORS[i % len(TAG_COLORS)])
+
+
+class TagCombo(QComboBox):
+    """'All frames' plus the document's tags; keeps its selection across refreshes."""
+
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+
+    def refresh(self):
+        cur = self.name()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem('All frames', None)
+        for i, t in enumerate(self.ed.doc.tags):
+            self.addItem(f'{t.name} ({t.start + 1}-{t.end + 1})', t.name)
+            self.setItemData(self.count() - 1, tag_color(i), Qt.DecorationRole)
+        self.setCurrentIndex(max(0, self.findData(cur)))
+        self.blockSignals(False)
+
+    def name(self):
+        return self.currentData()
+
+
 class TimelinePanel(QWidget):
     def __init__(self, ed, canvas):
         super().__init__()
@@ -376,6 +405,11 @@ class TimelinePanel(QWidget):
         self.onion = QCheckBox('Onion skin')
         self.onion.toggled.connect(self.set_onion)
         self.label = QLabel()
+        self.tag = TagCombo(ed)
+        self.tag.setToolTip('Play only this tag')
+        self.tag.currentIndexChanged.connect(lambda _: self.pos is not None and self.stop())
+        lay.addWidget(row(QLabel('Tags:'), self.tag, button('+ Tag', self.add_tag, 'Tag the current frame'),
+                          button('Edit', self.edit_tag), button('Del', self.del_tag, 'Delete the selected tag')))
         lay.addWidget(row(button('+', ed.add_frame, 'Add frame'),
                           button('Dup', lambda: ed.add_frame(True), 'Duplicate frame'),
                           button('Del', ed.delete_frame, 'Delete frame'),
@@ -388,6 +422,7 @@ class TimelinePanel(QWidget):
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.tick)
+        self.pos = None  # index into the play sequence while playing
         self.thumb_timer = QTimer(self)
         self.thumb_timer.setSingleShot(True)
         self.thumb_timer.setInterval(300)
@@ -410,8 +445,17 @@ class TimelinePanel(QWidget):
         self.list.blockSignals(True)
         self.list.clear()
         for i in range(len(self.ed.doc.frames)):
-            self.list.addItem(QListWidgetItem(self.thumb(i), str(i + 1)))
+            it = QListWidgetItem(self.thumb(i), str(i + 1))
+            for ti, t in enumerate(self.ed.doc.tags):  # a colored bar per tag: tint the frames it covers
+                if t.start <= i <= t.end:
+                    c = tag_color(ti)
+                    it.setBackground(c)
+                    it.setToolTip(t.name)
+                    it.setText(f'{i + 1} {t.name}' if i == t.start else str(i + 1))
+                    break
+            self.list.addItem(it)
         self.list.blockSignals(False)
+        self.tag.refresh()
         self.sync()
 
     def update_current_thumb(self):
@@ -430,24 +474,135 @@ class TimelinePanel(QWidget):
         self.dur.setValue(self.ed.doc.frames[self.ed.frame].duration_ms)
         self.label.setText(f'{self.ed.frame + 1}/{n}')
 
+    # ---- tags ----
+    def current_tag(self):
+        return next((t for t in self.ed.doc.tags if t.name == self.tag.name()), None)
+
+    def _tag_dialog(self, t=None):
+        from .dialogs import TagDialog
+        dlg = TagDialog(self, len(self.ed.doc.frames), t or Tag('Tag', self.ed.frame, self.ed.frame))
+        if not dlg.exec():
+            return None
+        new = dlg.tag()
+        if any(o.name == new.name and o is not t for o in self.ed.doc.tags):
+            self.ed.message.emit(f'A tag named {new.name!r} already exists')
+            return None
+        return new
+
+    def add_tag(self):
+        new = self._tag_dialog()
+        if new:
+            self.ed.tag_op('Add Tag', lambda tags: tags.append(new))
+            self.tag.setCurrentIndex(self.tag.findData(new.name))
+
+    def edit_tag(self):
+        t = self.current_tag()
+        i = self.ed.doc.tags.index(t) if t else -1
+        new = self._tag_dialog(t) if t else None
+        if new:
+            self.ed.tag_op('Edit Tag', lambda tags: tags.__setitem__(i, new))
+            self.tag.setCurrentIndex(self.tag.findData(new.name))
+
+    def del_tag(self):
+        t = self.current_tag()
+        if t:
+            i = self.ed.doc.tags.index(t)
+            self.ed.tag_op('Delete Tag', lambda tags: tags.pop(i))
+
+    # ---- playback ----
+    def stop(self):
+        self.timer.stop()
+        self.pos = None
+        self.play_btn.setText('▶ Play')
+
     def toggle_play(self):
-        if self.timer.isActive():
-            self.timer.stop()
-            self.play_btn.setText('▶ Play')
-        else:
-            self.ed.flush()
-            self.play_btn.setText('⏸ Pause')
-            self.timer.start(self.ed.doc.frames[self.ed.frame].duration_ms)
+        if self.pos is not None:
+            self.stop()
+            return
+        self.ed.flush()
+        seq = animate.tag_sequence(self.ed.doc, self.tag.name())
+        self.pos = seq.index(self.ed.frame) if self.ed.frame in seq else 0
+        self.ed.set_frame(seq[self.pos])
+        self.play_btn.setText('⏸ Pause')
+        self.timer.start(self.ed.doc.frames[self.ed.frame].duration_ms)
 
     def tick(self):
-        nxt = self.ed.frame + 1
-        if nxt >= len(self.ed.doc.frames):
+        seq = animate.tag_sequence(self.ed.doc, self.tag.name())
+        if seq[min(self.pos, len(seq) - 1)] != self.ed.frame and self.ed.frame in seq:
+            self.pos = seq.index(self.ed.frame)  # the user moved to another frame
+        self.pos += 1
+        if self.pos >= len(seq):
             if not self.loop.isChecked():
-                self.toggle_play()
+                self.stop()
                 return
-            nxt = 0
-        self.ed.set_frame(nxt)
+            self.pos = 0
+        self.ed.set_frame(seq[self.pos])
         self.timer.start(self.ed.doc.frames[self.ed.frame].duration_ms)
+
+
+class PreviewPanel(QWidget):
+    """Plays the composited frames on its own clock; follows edits through `changed`."""
+
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        self.pos = 0
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.view = GridView(8)
+        sa = QScrollArea()
+        sa.setWidget(self.view)
+        sa.setAlignment(Qt.AlignCenter)
+        sa.setMinimumSize(280, 180)
+        lay.addWidget(sa, 1)
+        self.play_btn = button('⏸ Pause', self.toggle, 'Play/pause the preview')
+        self.tag = TagCombo(ed)
+        self.pingpong = QCheckBox('Ping-pong')
+        for sig in (self.tag.currentIndexChanged, self.pingpong.toggled):
+            sig.connect(lambda *_: self.restart())
+        lay.addWidget(row(self.play_btn, self.tag, self.pingpong))
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.tick)
+        ed.structureChanged.connect(self.structure)
+        ed.changed.connect(self.show_frame)
+        self.structure()
+        self.timer.start(self.dur())
+
+    def seq(self):
+        return animate.tag_sequence(self.ed.doc, self.tag.name(), self.pingpong.isChecked())
+
+    def dur(self):
+        f = self.seq()[min(self.pos, len(self.seq()) - 1)]
+        return self.ed.doc.frames[f].duration_ms
+
+    def structure(self):
+        self.tag.refresh()
+        self.show_frame()
+
+    def restart(self):
+        self.pos = 0
+        self.show_frame()
+
+    def showEvent(self, ev):
+        self.show_frame()
+
+    def show_frame(self):
+        if not self.isVisible():  # a hidden dock should not re-render on every stroke
+            return
+        seq = self.seq()
+        self.pos = min(self.pos, len(seq) - 1)
+        self.view.set_grid(self.ed.composite(seq[self.pos]))
+
+    def toggle(self):
+        playing = self.timer.isActive()
+        self.timer.stop() if playing else self.timer.start(self.dur())
+        self.play_btn.setText('▶ Play' if playing else '⏸ Pause')
+
+    def tick(self):
+        self.pos = (self.pos + 1) % len(self.seq())
+        self.show_frame()
+        self.timer.start(self.dur())
 
 
 class ParticlesPanel(QWidget):

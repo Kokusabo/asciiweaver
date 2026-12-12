@@ -5,7 +5,7 @@ from PySide6.QtWidgets import QScrollArea, QWidget
 
 from PIL import Image
 
-from . import draw, theme
+from . import animate, draw, theme
 from .model import Grid, composite, is_opaque
 
 # Quadrant bits: 1 upper-left, 2 upper-right, 4 lower-left, 8 lower-right.
@@ -363,13 +363,37 @@ def export_png(grid, path, family, px, ink, paper=None):
         raise OSError(f'could not write {path}')
 
 
-def export_gif(doc, path, family, px, ink, paper):
-    """Animated GIF: frames rendered with Qt, encoded with Pillow, looping forever."""
-    frames, durations = [], []
-    for f in doc.frames:
+def _pil_frames(doc, family, px, ink, paper, rng):
+    """[(PIL RGBA image, duration)] of the composited frames."""
+    out = []
+    for f in animate.frames_in(doc, rng):
         img = render_image(composite(doc.layers, f), family, px, ink, paper).convertToFormat(QImage.Format_RGBA8888)
-        pil = Image.frombuffer('RGBA', (img.width(), img.height()), bytes(img.constBits()), 'raw', 'RGBA',
-                               img.bytesPerLine(), 1).convert('RGB')
-        frames.append(pil)
-        durations.append(f.duration_ms)
-    frames[0].save(path, 'GIF', save_all=True, append_images=frames[1:], duration=durations, loop=0)
+        out.append((Image.frombuffer('RGBA', (img.width(), img.height()), bytes(img.constBits()), 'raw', 'RGBA',
+                                     img.bytesPerLine(), 1), f.duration_ms))
+    return out
+
+
+def export_gif(doc, path, family, px, ink, paper, rng=None):
+    """Animated GIF: frames rendered with Qt, encoded with Pillow, looping forever."""
+    fr = _pil_frames(doc, family, px, ink, paper, rng)
+    frames = [im.convert('RGB') for im, _ in fr]
+    frames[0].save(path, 'GIF', save_all=True, append_images=frames[1:], duration=[d for _, d in fr], loop=0)
+
+
+def export_apng(doc, path, family, px, ink, paper, rng=None):
+    fr = _pil_frames(doc, family, px, ink, paper, rng)
+    fr[0][0].save(path, 'PNG', save_all=True, append_images=[im for im, _ in fr[1:]], duration=[d for _, d in fr], loop=0)
+
+
+def export_sheet(doc, path, family, px, ink, paper, columns=4, rng=None):
+    """All frames tiled into one PNG, `columns` per row."""
+    fr = [im for im, _ in _pil_frames(doc, family, px, ink, paper, rng)]
+    cols = max(1, min(columns, len(fr)))
+    rows = -(-len(fr) // cols)
+    w, h = fr[0].size
+    if w * cols * h * rows > 100_000_000:
+        raise ValueError('sprite sheet would be too large')
+    sheet = Image.new('RGBA', (w * cols, h * rows))
+    for i, im in enumerate(fr):
+        sheet.paste(im, (i % cols * w, i // cols * h))
+    sheet.save(path, 'PNG')

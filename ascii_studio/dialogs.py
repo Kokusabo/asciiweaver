@@ -8,9 +8,9 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import convert, draw
+from . import animate, convert, draw
 from .canvas import GridView
-from .model import Grid
+from .model import Grid, Tag
 
 PRESETS = [('80 × 25', 80, 25), ('80 × 24', 80, 24), ('120 × 40', 120, 40), ('160 × 50', 160, 50)]
 
@@ -501,3 +501,78 @@ class BannerDialog(QDialog):
 
     def refresh(self):
         self.view.set_grid(self.grid())
+
+
+class TagDialog(QDialog):
+    """Name, 1-based frame range and mode of one frame tag."""
+
+    def __init__(self, parent, nframes, tag):
+        super().__init__(parent)
+        self.setWindowTitle('Frame Tag')
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name = QLineEdit(tag.name)
+        self.name.setMaxLength(100)
+        self.start, self.end = QSpinBox(), QSpinBox()
+        for sp, v in ((self.start, tag.start), (self.end, tag.end)):
+            sp.setRange(1, nframes)
+            sp.setValue(v + 1)
+        self.mode = QComboBox()
+        self.mode.addItems(['loop', 'pingpong'])
+        self.mode.setCurrentText(tag.mode)
+        for label, w in (('Name', self.name), ('From frame', self.start), ('To frame', self.end), ('Mode', self.mode)):
+            form.addRow(label, w)
+        lay.addLayout(form)
+        ok_cancel(self, lay)
+
+    def tag(self):
+        a, b = sorted((self.start.value(), self.end.value()))
+        return Tag(self.name.text().strip() or 'Tag', a - 1, b - 1, self.mode.currentText())
+
+
+class TweenDialog(QDialog):
+    """Generate or overwrite frames of one layer with a movement or fade."""
+
+    def __init__(self, parent, ed):
+        super().__init__(parent)
+        self.setWindowTitle('Tween')
+        d = ed.doc
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.layer = QComboBox()
+        self.layer.addItems([l.name for l in d.layers])
+        self.layer.setCurrentIndex(ed.layer)
+        self.start = QSpinBox()
+        self.start.setRange(1, len(d.frames))
+        self.start.setValue(ed.frame + 1)
+        self.count = QSpinBox()
+        self.count.setRange(2, 500)
+        self.count.setValue(10)
+        self.effect = QComboBox()
+        self.effect.addItems(animate.EFFECTS)
+        self.edge = QComboBox()
+        self.edge.addItems(animate.EDGES)
+        self.dx, self.dy = QSpinBox(), QSpinBox()
+        for sp in (self.dx, self.dy):
+            sp.setRange(-1000, 1000)
+        self.dx.setValue(10)
+        self.rows = {}
+        for key, label, w in (('layer', 'Layer', self.layer), ('start', 'Start frame', self.start),
+                              ('count', 'Frames', self.count), ('effect', 'Effect', self.effect),
+                              ('dx', 'Move X', self.dx), ('dy', 'Move Y', self.dy), ('edge', 'Edge', self.edge)):
+            form.addRow(label, w)
+            self.rows[key] = (form.labelForField(w), w)
+        lay.addLayout(form)
+        ok_cancel(self, lay)
+        self.effect.currentTextChanged.connect(self.sync)
+        self.sync()
+
+    def sync(self):
+        e = self.effect.currentText()
+        for k, on in (('dx', e == 'move'), ('dy', e == 'move'), ('edge', e.startswith('slide'))):
+            for w in self.rows[k]:
+                w.setVisible(on)
+
+    def params(self):
+        return dict(layer=self.layer.currentIndex(), start=self.start.value() - 1, n=self.count.value(),
+                    effect=self.effect.currentText(), dx=self.dx.value(), dy=self.dy.value(), edge=self.edge.currentText())

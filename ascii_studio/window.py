@@ -9,12 +9,12 @@ from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog
                                QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
 from . import fileio, theme
-from .canvas import DEFAULT_FONT, CanvasWidget, export_gif, export_png, make_scroll
+from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll
 from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
-                      TextBoxDialog, TranscribeDialog, plain)
+                      TextBoxDialog, TranscribeDialog, TweenDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
-from .panels import CharsPanel, ParticlesPanel, ColorsPanel, LayersPanel, TimelinePanel, ToolOptionsPanel, dock
+from .panels import CharsPanel, ParticlesPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
 from .start import StartScreen
 from .tools import TOOLS
 
@@ -408,6 +408,9 @@ class MainWindow(QMainWindow):
         self.tabifyDockWidget(layers, hist)
         layers.raise_()
         self.add_particles_dock(layers)
+        pv = add(Qt.RightDockWidgetArea, 'Preview', 'preview', PreviewPanel(ed))
+        pv.setFloating(True)
+        pv.hide()
 
     def add_particles_dock(self, layers):
         self.particles = ParticlesPanel(self.ed, self.canvas, lambda: self.set_tool('emitter'))
@@ -511,6 +514,8 @@ class MainWindow(QMainWindow):
         m.addAction(a('&Previous Frame', lambda: ed.set_frame(ed.frame - 1), ','))
         m.addAction(a('&Next Frame', lambda: ed.set_frame(ed.frame + 1), '.'))
         m.addAction(a('&Play / Pause', self.timeline.toggle_play, 'P', glyph='▶'))
+        m.addAction(a('&Tween…', self.tween))
+        m.addAction(a('Pre&view Window', lambda: (self.docks['preview'].show(), self.docks['preview'].raise_())))
 
         self.transcribe_menu = m = mb.addMenu('&Transcribe')
         m.addAction(a('&Text Box…', lambda: self.text_box(*(ed.selection or (0, 0, 30, 0)))))
@@ -524,6 +529,13 @@ class MainWindow(QMainWindow):
         m.addAction(a('&About', lambda: QMessageBox.about(
             self, APP, f'<b>{APP}</b><br>ASCII / ANSI art, diagrams, banners, particles and animation.')))
 
+    def tween(self):
+        dlg = TweenDialog(self, self.ed)
+        if dlg.exec():
+            p = dlg.params()
+            self.ed.tween(p.pop('layer'), p.pop('start'), p.pop('n'), p.pop('effect'),
+                          ink=self.canvas.ink.rgb() & 0xFFFFFF, paper=self.canvas.paper.rgb() & 0xFFFFFF, **p)
+
     def build_export_menu(self, m):
         a = self.act
         m.addAction(a('Plain &Text…', lambda: self.export('txt')))
@@ -532,6 +544,8 @@ class MainWindow(QMainWindow):
         m.addAction(a('&PNG Image…', lambda: self.export('png'), 'Ctrl+Shift+E'))
         m.addSeparator()
         m.addAction(a('Animated &GIF…', lambda: self.export('gif')))
+        m.addAction(a('Animated PN&G (APNG)…', lambda: self.export('apng')))
+        m.addAction(a('&Sprite Sheet…', lambda: self.export('sheet')))
         m.addAction(a('HTML &Player…', lambda: self.export('player.html')))
         m.addAction(a('Terminal Pla&yer (.py)…', lambda: self.export('py')))
         m.addAction(a('&Frames as TXT…', lambda: self.export('frames')))
@@ -556,7 +570,19 @@ class MainWindow(QMainWindow):
             if not m:
                 return
             opt['mode'] = m
-        if kind in ('png', 'gif') and 'px' not in opt:
+        if kind in ('gif', 'apng', 'sheet', 'player.html', 'py') and 'tag' not in opt and ed.doc.tags:
+            t = self.ask('Export', 'Frames:', ['All frames'] + [t.name for t in ed.doc.tags])
+            if not t:
+                return
+            opt['tag'] = None if t == 'All frames' else t
+        tag = next((t for t in ed.doc.tags if t.name == opt.get('tag')), None)
+        rng = (tag.start, tag.end) if tag else None
+        if kind == 'sheet' and 'columns' not in opt:
+            n, ok = QInputDialog.getInt(self, 'Sprite Sheet', 'Columns:', 4, 1, 1000)
+            if not ok:
+                return
+            opt['columns'] = n
+        if kind in ('png', 'gif', 'apng', 'sheet') and 'px' not in opt:
             px, ok = QInputDialog.getInt(self, 'Image Export', 'Font size (px):', 16, 4, 128)
             if not ok:
                 return
@@ -570,7 +596,7 @@ class MainWindow(QMainWindow):
             if kind == 'frames':
                 path = QFileDialog.getExistingDirectory(self, 'Export Frames To', self.last_dir())
             else:
-                ext = {'player.html': 'html'}.get(kind, kind)
+                ext = {'player.html': 'html', 'apng': 'png', 'sheet': 'png'}.get(kind, kind)
                 path, _ = QFileDialog.getSaveFileName(self, 'Export', f'{base}.{"player." if kind == "player.html" else ""}{ext}',
                                                       f'*.{ext}')
             if not path:
@@ -585,13 +611,18 @@ class MainWindow(QMainWindow):
                 export_png(frame, path, self.canvas.family, opt['px'], self.canvas.ink,
                            None if opt.get('transparent') else self.canvas.paper)
             elif kind == 'gif':
-                export_gif(ed.doc, path, self.canvas.family, opt['px'], self.canvas.ink, self.canvas.paper)
+                export_gif(ed.doc, path, self.canvas.family, opt['px'], self.canvas.ink, self.canvas.paper, rng)
+            elif kind == 'apng':
+                export_apng(ed.doc, path, self.canvas.family, opt['px'], self.canvas.ink, self.canvas.paper, rng)
+            elif kind == 'sheet':
+                export_sheet(ed.doc, path, self.canvas.family, opt['px'], self.canvas.ink, self.canvas.paper,
+                             opt['columns'], rng)
             else:
                 text = {'txt': lambda: fileio.export_txt(frame),
                         'ans': lambda: fileio.export_ansi(frame, opt['mode']),
                         'html': lambda: fileio.export_html(frame, ink, paper),
-                        'player.html': lambda: fileio.export_html_player(ed.doc, ink, paper),
-                        'py': lambda: fileio.export_player_py(ed.doc, opt['mode'])}[kind]()
+                        'player.html': lambda: fileio.export_html_player(ed.doc, ink, paper, rng=rng),
+                        'py': lambda: fileio.export_player_py(ed.doc, opt['mode'], rng)}[kind]()
                 with open(path, 'w', encoding='utf-8') as f:
                     f.write(text)
                 if kind == 'py':
