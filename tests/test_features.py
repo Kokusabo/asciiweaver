@@ -22,11 +22,11 @@ from PIL import Image
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QFont, QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButton
+from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButton, QTableWidgetItem
 
 app = QApplication.instance() or QApplication([])
 
-from ascii_studio import convert, fileio, panels, particles, theme, window
+from ascii_studio import convert, draw, fileio, palettes, panels, particles, theme, window
 from ascii_studio.canvas import GridView
 from ascii_studio.dialogs import BannerDialog, TranscribeDialog
 from ascii_studio.model import EMPTY, Document, Grid, Tag, composite
@@ -1408,6 +1408,140 @@ class TestB3(Base):
         a = img.pixelColor(30 * c.cw, 5 * c.chh + 2).lightness()
         b = img.pixelColor(30 * c.cw, 7 * c.chh + 2).lightness()
         self.assertGreater(a, b)
+
+
+class TestB4(Base):
+    def setUp(self):
+        super().setUp()
+        self.w.settings.remove('favChars')
+        self.w.settings.remove('customPalette')
+
+    def run_table(self, edit, name='Table…'):
+        def run(d):
+            edit(d)
+            return 1
+        with mock.patch.object(window.TableDialog, 'exec', run):
+            self.w.by_name[name].trigger()
+
+    def test_table_dialog(self):
+        def edit(d):
+            d.cells.item(0, 0).setText('Item')
+            d.cells.item(0, 1).setText('Qty')
+            d.rows.setValue(3)
+            d.cells.setItem(2, 0, QTableWidgetItem('pear'))
+            d.style.setCurrentText('double')
+        self.run_table(edit)
+        f = self.ed.floating
+        self.assertEqual(f['label'], 'Table')
+        rows = [''.join(c[0] for c in f['cells'][y * f['w']:(y + 1) * f['w']]) for y in range(f['h'])]
+        self.assertEqual(rows[0], '╔══════╦═════╗')
+        self.assertEqual(rows[2], '╠══════╬═════╣')
+        self.assertIn('║ pear ║', rows[4])
+
+    def test_paste_csv_table(self):
+        window.QGuiApplication.clipboard().setText('a,b\n1,2\n')
+        seen = []
+        self.run_table(lambda d: seen.append(d.data()), 'Paste CSV/TSV as Table…')
+        self.assertEqual(seen[0], [['a', 'b'], ['1', '2']])
+        self.assertEqual(self.ed.floating['h'], 5)
+        self.ed.floating = None
+        window.QGuiApplication.clipboard().setText('')
+        with mock.patch.object(window.QMessageBox, 'warning') as warn:
+            self.w.by_name['Paste CSV/TSV as Table…'].trigger()
+        warn.assert_called_once()
+
+    def test_templates(self):
+        names = ['banner-frame', 'flowchart', 'readme-header', 'ui-mockup']
+        n0 = self.w.tabs.count()
+        for i, name in enumerate(names):
+            with mock.patch.object(window.QInputDialog, 'getItem', return_value=(name, True)):
+                self.w.by_name['New from Template…'].trigger()
+            self.assertEqual(self.w.tabs.count(), n0 + i + 1)
+            self.assertIsNone(self.ed.s.path)
+            self.assertTrue(any(c[0] != ' ' for c in self.ed.grid().cells), name)
+        with mock.patch.object(window.QInputDialog, 'getItem', return_value=('../../etc/passwd', True)):
+            self.w.by_name['New from Template…'].trigger()
+        self.assertEqual(self.w.tabs.count(), n0 + 4)
+        for n in names:
+            fileio.load_astudio(os.path.join(window.TEMPLATES, n + '.astudio'))
+
+    def test_colorize_selection(self):
+        ed = self.ed
+        for x in range(4):
+            self.put(x, 0, 'x')
+        ed.set_selection((0, 0, 4, 1))
+        with mock.patch.object(window.QInputDialog, 'getItem', return_value=('Rainbow horizontal', True)):
+            self.w.by_name['Colorize Selection…'].trigger()
+        fgs = [ed.grid().get(x, 0)[1] for x in range(4)]
+        self.assertEqual(fgs[0], 0xff0000)
+        self.assertEqual(len(set(fgs)), 4)
+        self.assertEqual(ed.grid().get(5, 0)[1], None)
+        ed.undo.undo()
+        self.assertEqual(ed.grid().get(0, 0)[1], None)
+
+    def test_char_search_and_favorites(self):
+        p = self.w.docks['chars'].widget()
+        self.assertIn('→', panels.search_chars('rightwards arrow'))
+        self.assertIn('█', panels.search_chars('full block'))
+        self.assertEqual(panels.search_chars('zzzzqq'), '')
+        p.search.setText('heart')
+        self.assertIn('♥', [p.list.item(i).text() for i in range(p.list.count())])
+        p.search.setText('')
+        p.toggle_favorite('♥')
+        p.toggle_favorite('█')
+        p.toggle_favorite('♥')
+        p.cat.setCurrentText('Favorites')
+        self.assertEqual([p.list.item(i).text() for i in range(p.list.count())], ['█'])
+        class Menu:  # QMenu.exec cannot be patched on the C++ class, and a real one would block
+            def __init__(self, parent): self.acts = []
+            def addAction(self, t): self.acts.append(t); return t
+            def exec(self, pos): return self.acts[0]
+        with mock.patch.object(panels, 'QMenu', Menu):
+            p.menu(p.list.visualItemRect(p.list.item(0)).center())
+        self.assertEqual(p.list.count(), 0)
+
+    def test_palettes(self):
+        cp = self.w.docks['colors'].widget()
+        for name, n in (('CGA 16', 16), ('Handheld Green 4', 4), ('Fantasy 16', 16), ('xterm 256', 256)):
+            cp.pal.setCurrentText(name)
+            self.assertEqual(len(cp.grid.colors), n)
+        self.ed.set_colors(fg=0x123456)
+        cp.add_fg()
+        cp.add_fg()
+        self.assertEqual((cp.pal.currentText(), cp.grid.colors), ('Custom', [0x123456]))
+        d = tmp()
+        path = os.path.join(d, 'p.gpl')
+        with mock.patch.object(panels.QFileDialog, 'getSaveFileName', return_value=(path, '')):
+            cp.save_gpl()
+        with mock.patch.object(panels.QFileDialog, 'getOpenFileName', return_value=(path, '')):
+            cp.load_gpl()
+        self.assertEqual((cp.pal.currentText(), cp.grid.colors), ('Custom', [0x123456]))
+        with open(path, 'wb') as f:
+            f.write(b'GIMP Palette\nName: Mine\n1 2 3\n')
+        with mock.patch.object(panels.QFileDialog, 'getOpenFileName', return_value=(path, '')):
+            cp.load_gpl()
+        self.assertEqual((cp.pal.currentText(), cp.grid.colors), ('Mine', [0x010203]))
+        with open(path, 'wb') as f:
+            f.write(b'garbage')
+        with mock.patch.object(panels.QFileDialog, 'getOpenFileName', return_value=(path, '')), \
+                mock.patch.object(panels.QMessageBox, 'warning') as warn:
+            cp.load_gpl()
+        warn.assert_called_once()
+        self.assertEqual(cp.grid.colors, [0x010203])
+
+    def test_replace_color(self):
+        self.put(1, 1, 'a', fg=0xff0000)
+        self.put(2, 1, 'b', fg=0x00ff00)
+        self.ed.set_colors(fg=0xff0000, bg=0x0000ff)
+        seen = []
+
+        def run(d):
+            seen.append((d.f[1].text(), d.r[1].text()))
+            return 1
+        with mock.patch.object(window.ReplaceDialog, 'exec', run):
+            self.w.by_name['Replace Color…'].trigger()
+        self.assertEqual(seen, [('#ff0000', '#0000ff')])
+        self.assertEqual((self.ed.grid().get(1, 1)[1], self.ed.grid().get(2, 1)[1]), (0x0000ff, 0x00ff00))
 
 
 if __name__ == '__main__':

@@ -644,6 +644,27 @@ class Editor(QObject):
         self.brush_cells = None
         self.stateChanged.emit()
 
+    def colorize(self, mode, c0, c1):
+        """Recolor the non-space cells of the selection (the whole layer without one) in one undo step."""
+        self.flush()
+        if self.locked():
+            self.message.emit('Layer is locked')
+            return
+        x, y, w, h = self.selection or (0, 0, self.doc.w, self.doc.h)
+        g = self.grid()
+        inside = self.sel_cells() or {i for i in range(self.doc.w * self.doc.h)}
+        pts = [(px, py) for py in range(max(0, y), min(self.doc.h, y + h)) for px in range(max(0, x), min(self.doc.w, x + w))
+               if py * self.doc.w + px in inside]
+        keep = set(pts)
+        block = draw.colorize_cells([g.get(px, py) if (px, py) in keep else EMPTY for py in range(y, y + h)
+                                     for px in range(x, x + w)], w, h, mode, c0, c1)
+        fi, li = self.frame, self.layer
+        new = Grid(g.w, g.h, list(g.cells))
+        for px, py in pts:
+            new.set(px, py, block[(py - y) * w + px - x])
+        if new.cells != g.cells:
+            self.doc_op('Colorize', lambda d: d.frames[fi].grids.__setitem__(li, new))
+
     def replace(self, find, repl, scope='layer'):
         """Replace cells matching `find` with `repl` ((ch, fg, bg), ... = any/unchanged) in one undo step.
         scope: layer | layers (this frame) | frames. Returns the number of cells changed."""

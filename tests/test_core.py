@@ -9,7 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from ascii_studio import animate, convert, draw, fileio, particles, stamps
+from ascii_studio import animate, convert, draw, fileio, palettes, particles, stamps, table
 from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, Tag, apply_diff, composite, diff, nearest, XTERM256
 
 
@@ -656,6 +656,64 @@ class TestStamps(unittest.TestCase):
             try:
                 stamps.load_json(write('z.json', data))
             except (ValueError, OSError):
+                pass
+
+
+class TestB4Core(unittest.TestCase):
+    def test_table_junctions(self):
+        t = table.build([['a', 'bb'], ['c', 'd']], 'single', True)
+        self.assertEqual(t, ['┌───┬────┐', '│ a │ bb │', '├───┼────┤', '│ c │ d  │', '└───┴────┘'])
+        self.assertEqual(table.build([['a', 'b']], 'ascii', False), ['+---+---+', '| a | b |', '+---+---+'])
+        self.assertEqual(table.build([['a'], ['b']], 'double', True)[2], '╠═══╣')
+        self.assertEqual(table.build([['abcdef', 'x']], 'single', False, [3, 3])[1], '│ abc │ x   │')
+        self.assertEqual({len(r) for r in table.build([['a'], ['b', 'c', 'd']], 'rounded')}, {13})
+
+    def test_table_limits_and_csv(self):
+        self.assertEqual(table.parse_csv('a,b\n"x,y",2'), [['a', 'b'], ['x,y', '2']])
+        self.assertEqual(table.parse_csv('a\tb\n1\t2'), [['a', 'b'], ['1', '2']])
+        big = table.parse_csv('\n'.join(','.join('v' * 45 for _ in range(60)) for _ in range(250)))
+        self.assertEqual((len(big), len(big[0]), len(big[0][0])), (table.MAX_ROWS, table.MAX_COLS, table.MAX_CELL))
+        for bad in ('', '\n\n'):
+            with self.assertRaises(ValueError):
+                table.parse_csv(bad)
+        with self.assertRaises(ValueError):
+            table.build([['x'] * 51])
+
+    def test_colorize(self):
+        cells = [('a', None, None), (' ', None, None), ('b', None, 5), ('c', None, None)]
+        out = draw.colorize_cells(cells, 4, 1, 'Rainbow horizontal')
+        self.assertEqual(out[1], cells[1])
+        self.assertEqual((out[0][1], out[2][2]), (0xff0000, 5))
+        self.assertNotEqual(out[0][1], out[3][1])
+        g = draw.colorize_cells(cells, 2, 2, 'Gradient vertical', 0xff0000, 0x0000ff)
+        self.assertEqual((g[0][1], g[2][1], g[3][1]), (0xff0000, 0x0000ff, 0x0000ff))
+        with self.assertRaises(ValueError):
+            draw.colorize_cells(cells, 4, 1, 'nope')
+
+    def test_gpl(self):
+        name, cols = palettes.parse_gpl(b'GIMP Palette\nName: Test\nColumns: 4\n# c\n  0   0   0 Black\n255 128   1\n')
+        self.assertEqual((name, cols), ('Test', [0, 0xff8001]))
+        self.assertEqual(palettes.parse_gpl(palettes.to_gpl('x', palettes.PRESETS['Fantasy 16']))[1], palettes.PRESETS['Fantasy 16'])
+        bad = [b'', b'nope', b'GIMP Palette\n', b'GIMP Palette\n256 0 0\n', b'GIMP Palette\n-1 0 0\n', b'GIMP Palette\n1 2\n',
+               b'GIMP Palette\n1 2 x\n', b'GIMP Palette\n\xff\xfe\n', b'GIMP Palette\n' + b'1 1 1\n' * 1025,
+               b'GIMP Palette\n#' + b'x' * 70000, b'GIMP Palette\n1.5 0 0\n']
+        for b in bad:
+            with self.assertRaises(ValueError, msg=b[:30]):
+                palettes.parse_gpl(b)
+        self.assertEqual(len(palettes.parse_gpl(b'GIMP Palette\n' + b'1 1 1\n' * 1024)[1]), 1024)
+        for n, p in palettes.PRESETS.items():
+            self.assertTrue(p and all(0 <= c <= 0xffffff for c in p), n)
+        rng = random.Random(7)
+        valid = palettes.to_gpl('f', [1, 2, 3])
+        for _ in range(300):  # fuzz: only ValueError may escape
+            b = bytearray(valid)
+            for _ in range(rng.randrange(1, 6)):
+                b[rng.randrange(len(b))] = rng.randrange(256)
+            if rng.random() < .3:
+                b = b[:rng.randrange(len(b))]
+            try:
+                palettes.parse_gpl(bytes(b))
+            except ValueError:
                 pass
 
 

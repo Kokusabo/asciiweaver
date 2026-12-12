@@ -1,4 +1,5 @@
 """Drawing algorithms: shapes, fill, box-drawing auto-join, mirroring, text layout. No Qt."""
+import colorsys
 import textwrap
 from collections import deque
 
@@ -329,3 +330,26 @@ def layout_text(text, width, height=0, align='left', valign='top', border=None, 
                 + [vt + r + vt for r in rows]
                 + [box_char(border, N | E) + hz * (width - 2) + box_char(border, N | W)])
     return [r[:width].ljust(width) for r in rows[:height]] + [' ' * width] * max(0, height - len(rows))
+
+
+COLORIZE_MODES = ['Rainbow horizontal', 'Rainbow vertical', 'Gradient horizontal', 'Gradient vertical']
+
+
+def colorize_cells(cells, w, h, mode, c0=0xffffff, c1=0x000000):
+    """Set the foreground of every non-space cell by its position. mode is one of COLORIZE_MODES."""
+    if mode not in COLORIZE_MODES:
+        raise ValueError(f'unknown mode {mode!r}')
+    out = []
+    for i, c in enumerate(cells):
+        if c[0] == ' ':
+            out.append(c)
+            continue
+        x, y = i % w, i // w
+        t = (x / (w - 1) if w > 1 else 0) if mode.endswith('horizontal') else (y / (h - 1) if h > 1 else 0)
+        if mode.startswith('Rainbow'):
+            r, g, b = colorsys.hsv_to_rgb(t * 5 / 6, 1, 1)  # stop short of 1.0, which wraps back to red
+            col = (round(r * 255) << 16) | (round(g * 255) << 8) | round(b * 255)
+        else:
+            col = sum(round(((c0 >> s) & 255) * (1 - t) + ((c1 >> s) & 255) * t) << s for s in (16, 8, 0))
+        out.append((c[0], col, c[2]))
+    return out

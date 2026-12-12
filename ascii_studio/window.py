@@ -8,10 +8,10 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication,
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
                                QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
-from . import fileio, stamps, theme
+from . import draw, fileio, stamps, table, theme
 from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll, with_rulers
 from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ReplaceDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
-                      TextBoxDialog, TranscribeDialog, TweenDialog, plain)
+                      TableDialog, TextBoxDialog, TranscribeDialog, TweenDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
 from .panels import CharsPanel, NavigatorPanel, ParticlesPanel, StampsPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
@@ -31,6 +31,8 @@ OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;ASCII St
 TOOL_GLYPHS = {'select': '⬚', 'pencil': '✎', 'eraser': '⌫', 'line': '╱', 'rect': '▭', 'ellipse': '◯',
                'connector': '↳', 'fill': '◍', 'text': 'T', 'textbox': '¶', 'picker': '⊙', 'spray': '⁘',
                'shade': '▒', 'emitter': '✺', 'wand': '✦', 'pixel': '▀'}
+
+TEMPLATES = os.path.join(os.path.dirname(__file__), 'templates')
 
 
 class MainWindow(QMainWindow):
@@ -431,6 +433,7 @@ class MainWindow(QMainWindow):
         ed, mb, a = self.ed, self.menuBar(), self.act
         m = mb.addMenu('&File')
         m.addAction(a('&New…', lambda: self.from_start(self.new_doc), QKeySequence.New, glyph='✚'))
+        m.addAction(a('New from &Template…', self.new_from_template))
         m.addAction(a('New &Window', lambda: MainWindow().show(), 'Ctrl+Shift+N'))
         m.addAction(a('&Open…', lambda: self.from_start(self.open_dialog), QKeySequence.Open, glyph='⇪'))
         self.recent_menu = m.addMenu('Open &Recent')
@@ -465,6 +468,8 @@ class MainWindow(QMainWindow):
         m.addAction(a('&Fill Selection', ed.fill_selection, 'Ctrl+Shift+F'))
         m.addAction(a('Pattern Fill', ed.pattern_fill))
         m.addAction(a('&Replace…', self.replace, 'Ctrl+H'))
+        m.addAction(a('Replace &Color…', self.replace_color))
+        m.addAction(a('Colori&ze Selection…', self.colorize))
         m.addSeparator()
         m.addAction(a('Select Same Char', lambda: ed.select_same('char')))
         m.addAction(a('Select Same Color', lambda: ed.select_same('color')))
@@ -657,6 +662,8 @@ class MainWindow(QMainWindow):
     def build_transcribe_menu(self, m):
         m.addAction(self.act('&Image / GIF → ASCII…', lambda: self.from_start(self.transcribe), 'Ctrl+I', glyph='▤'))
         m.addAction(self.act('&Banner Text…', lambda: self.from_start(self.banner), 'Ctrl+B', glyph='A'))
+        m.addAction(self.act('Ta&ble…', self.table))
+        m.addAction(self.act('Paste &CSV/TSV as Table…', lambda: self.table(True)))
 
     def transcribe(self):
         dlg = TranscribeDialog(self, self.last_dir())
@@ -882,6 +889,50 @@ class MainWindow(QMainWindow):
         if dlg.exec():
             n = ed.replace(*dlg.values())
             ed.message.emit(f'Replaced {n} cells' if n else 'Nothing to replace')
+
+    def replace_color(self):
+        ed = self.ed
+        hexc = lambda c: '' if c is None else f'#{c:06x}'
+        dlg = ReplaceDialog(self, '', hexc(ed.fg), '', hexc(ed.bg) or 'none')
+        dlg.setWindowTitle('Replace Color')
+        if dlg.exec():
+            n = ed.replace(*dlg.values())
+            ed.message.emit(f'Replaced {n} cells' if n else 'Nothing to replace')
+
+    def colorize(self):
+        mode, ok = QInputDialog.getItem(self, 'Colorize Selection', 'Effect:', draw.COLORIZE_MODES, 0, False)
+        if ok:  # gradients run from the foreground to the background color
+            self.ed.colorize(mode, self.ed.fg if self.ed.fg is not None else 0xffffff,
+                             self.ed.bg if self.ed.bg is not None else 0x000000)
+
+    def table(self, from_clipboard=False):
+        data = None
+        if from_clipboard:
+            try:
+                data = table.parse_csv(QGuiApplication.clipboard().text())
+            except ValueError as e:
+                QMessageBox.warning(self, APP, f'Paste as table failed:\n{e}')
+                return
+        dlg = TableDialog(self, self.ed, data)
+        if dlg.exec():
+            try:
+                g = dlg.grid()
+            except ValueError as e:
+                QMessageBox.warning(self, APP, f'Table failed:\n{e}')
+                return
+            self.float_in(g.w, g.h, g.cells, *self.ed.anchor(), 'Table')
+
+    def new_from_template(self):
+        names = sorted(n[:-8] for n in os.listdir(TEMPLATES) if n.endswith('.astudio'))
+        name, ok = QInputDialog.getItem(self, 'New from Template', 'Template:', names, 0, False)
+        if not ok or name not in names:  # the name only ever picks a file we shipped
+            return
+        try:
+            doc = fileio.load_astudio(os.path.join(TEMPLATES, name + '.astudio'))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP, f'Could not open template:\n{e}')
+            return
+        self.add_tab(self.ed.add_session(doc))
 
     def scale(self):
         pct, ok = QInputDialog.getInt(self, 'Scale Selection', 'Percent:', 200, 50, 400, 25)

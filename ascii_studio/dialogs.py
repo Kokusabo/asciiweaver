@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import animate, convert, draw
+from . import animate, convert, draw, table
 from .canvas import GridView
 from .model import Grid, Tag
 
@@ -132,6 +132,68 @@ class TextBoxDialog(QDialog):
         rows = draw.layout_text(self.text.toPlainText(), self.w.value(), self.h.value(), self.align.currentText(),
                                 self.valign.currentText(), None if b == 'none' else b, self.pad.value())
         return rows_to_grid(rows, self.ed.fg, self.ed.bg)
+
+    def refresh(self):
+        self.view.set_grid(self.grid())
+
+
+class TableDialog(QDialog):
+    """Edit a grid of cell text and see the box-drawn table. `data` pre-fills it (e.g. from CSV)."""
+
+    def __init__(self, parent, ed, data=None):
+        super().__init__(parent)
+        self.ed = ed
+        self.setWindowTitle('Table')
+        data = data or [['Name', 'Value'], ['', '']]
+        lay = QHBoxLayout(self)
+        left = QVBoxLayout()
+        self.cells = QTableWidget()
+        self.cells.setMinimumWidth(300)
+        left.addWidget(self.cells, 1)
+        form = QFormLayout()
+        self.rows, self.cols, self.width = QSpinBox(), QSpinBox(), QSpinBox()
+        self.rows.setRange(1, table.MAX_ROWS)
+        self.cols.setRange(1, table.MAX_COLS)
+        self.width.setRange(0, 100)
+        self.width.setSpecialValueText('auto')
+        self.header = QCheckBox('First row is a header')
+        self.header.setChecked(True)
+        self.style = QComboBox()
+        self.style.addItems(draw.BOX_STYLES)
+        self.style.setCurrentText(ed.opts['box'] if ed.opts['box'] in draw.BOX_STYLES else 'single')
+        for label, wdg in (('Rows', self.rows), ('Columns', self.cols), ('Column width', self.width), ('Style', self.style)):
+            form.addRow(label, wdg)
+        form.addRow(self.header)
+        left.addLayout(form)
+        ok_cancel(self, left)
+        lay.addLayout(left)
+        self.view = GridView()
+        lay.addWidget(preview_area(self.view), 1)
+        self.cells.setRowCount(len(data))
+        self.cells.setColumnCount(max(map(len, data)))
+        for y, r in enumerate(data):
+            for x, t in enumerate(r):
+                self.cells.setItem(y, x, QTableWidgetItem(t))
+        self.rows.setValue(self.cells.rowCount())
+        self.cols.setValue(self.cells.columnCount())
+        self.rows.valueChanged.connect(self.cells.setRowCount)
+        self.cols.valueChanged.connect(self.cells.setColumnCount)
+        for sig in (self.cells.cellChanged, self.rows.valueChanged, self.cols.valueChanged, self.width.valueChanged,
+                    self.header.toggled, self.style.currentIndexChanged):
+            sig.connect(self.refresh)
+        self.refresh()
+
+    def data(self):
+        return [[(self.cells.item(y, x).text() if self.cells.item(y, x) else '') for x in range(self.cells.columnCount())]
+                for y in range(self.cells.rowCount())]
+
+    def lines(self):
+        n = self.cols.value()
+        return table.build(self.data(), self.style.currentText(), self.header.isChecked(),
+                           [self.width.value()] * n if self.width.value() else None)
+
+    def grid(self):
+        return rows_to_grid(self.lines(), self.ed.fg, self.ed.bg)
 
     def refresh(self):
         self.view.set_grid(self.grid())
@@ -594,13 +656,13 @@ def parse_color(t, blank=...):
 class ReplaceDialog(QDialog):
     """Find a char and/or colors and replace them. Blank find fields match anything, blank replacements change nothing."""
 
-    def __init__(self, parent, ch='', fg='', bg=''):
+    def __init__(self, parent, ch='', fg='', bg='', rfg=''):
         super().__init__(parent)
         self.setWindowTitle('Replace')
         lay = QVBoxLayout(self)
         form = QFormLayout()
         self.f = [QLineEdit(ch), QLineEdit(fg), QLineEdit(bg)]
-        self.r = [QLineEdit(), QLineEdit(), QLineEdit()]
+        self.r = [QLineEdit(), QLineEdit(rfg), QLineEdit()]
         for e in (self.f[0], self.r[0]):
             e.setMaxLength(1)
         for e in self.f[1:] + self.r[1:]:

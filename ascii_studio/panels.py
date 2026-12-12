@@ -1,15 +1,16 @@
 """Dock panels."""
 import os
+import unicodedata
 from dataclasses import fields
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComboBox, QDockWidget, QDoubleSpinBox, QFormLayout,
-                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
-                               QVBoxLayout, QWidget)
+                               QFileDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
+                               QListWidgetItem, QMenu, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QMessageBox, QVBoxLayout, QWidget)
 
-from . import animate, draw, particles, stamps
+from . import animate, draw, palettes, particles, stamps
 from .canvas import GridView, qcolor, render_image
 from .model import ANSI16, XTERM256, Grid, Tag
 
@@ -133,7 +134,21 @@ CHAR_SETS = {
     'Symbols': '·•°±×÷¤§¶©®™µ¢£¥€‰♪♫☺☻☼♀♂✓✗∞≈≠≤≥∑√∫∆Ωπαβγδθλσφψω',
     'Braille': ''.join(chr(c) for c in range(0x2801, 0x2900)),
     'Recent': '',
+    'Favorites': '',
 }
+# (first, last) code points searched by Unicode name: Latin-1, arrows, math, box, blocks, geometric, symbols, dingbats, braille
+SEARCH_RANGES = [(0xA0, 0xFF), (0x2190, 0x21FF), (0x2200, 0x22FF), (0x2500, 0x257F), (0x2580, 0x259F), (0x25A0, 0x25FF),
+                 (0x2600, 0x26FF), (0x2700, 0x27BF), (0x2800, 0x28FF)]
+_NAMED = None
+
+
+def search_chars(query, limit=500):
+    global _NAMED
+    if _NAMED is None:
+        _NAMED = [(c, unicodedata.name(c)) for a, b in SEARCH_RANGES for c in map(chr, range(a, b + 1))
+                  if c.isprintable() and c.strip() and unicodedata.name(c, '')]
+    q = query.strip().upper()
+    return ''.join(c for c, n in _NAMED if q in n)[:limit]
 
 
 class CharsPanel(QWidget):
@@ -156,6 +171,12 @@ class CharsPanel(QWidget):
         top.addWidget(self.cat, 1)
         top.addWidget(self.entry, 1)
         lay.addLayout(top)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('search by name: arrow, heart, block…')
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.fill)
+        lay.addWidget(self.search)
+        self.settings = QSettings('ascii-studio', 'ascii-studio')
         self.list = QListWidget()
         self.list.setViewMode(QListView.IconMode)
         self.list.setFlow(QListView.LeftToRight)
@@ -168,6 +189,8 @@ class CharsPanel(QWidget):
         f.setPixelSize(16)
         self.list.setFont(f)
         self.list.itemClicked.connect(lambda it: ed.set_char(it.text()))
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.menu)
         lay.addWidget(self.list, 1)
         self.cat.currentTextChanged.connect(self.fill)
         ed.stateChanged.connect(self.sync)
@@ -177,12 +200,34 @@ class CharsPanel(QWidget):
     def fill(self):
         self.list.clear()
         name = self.cat.currentText()
-        chars = ''.join(self.ed.recent) if name == 'Recent' else CHAR_SETS[name]
+        chars = ''.join(self.ed.recent) if name == 'Recent' else self.favorites() if name == 'Favorites' else CHAR_SETS[name]
+        if self.search.text().strip():
+            chars = search_chars(self.search.text())
         for ch in chars:
             it = QListWidgetItem(ch)
             it.setTextAlignment(Qt.AlignCenter)
             it.setToolTip(f'U+{ord(ch):04X}')
             self.list.addItem(it)
+
+    def favorites(self):
+        v = self.settings.value('favChars', '', type=str)
+        return ''.join(dict.fromkeys(c for c in v if c.isprintable()))[:500]  # settings are user-editable: re-validate
+
+    def menu(self, pos):
+        it = self.list.itemAt(pos)
+        if not it:
+            return
+        fav = it.text() in self.favorites()
+        m = QMenu(self)
+        act = m.addAction('Remove from Favorites' if fav else 'Add to Favorites')
+        if m.exec(self.list.mapToGlobal(pos)) is act:
+            self.toggle_favorite(it.text())
+
+    def toggle_favorite(self, ch):
+        favs = self.favorites()
+        self.settings.setValue('favChars', favs.replace(ch, '') if ch in favs else favs + ch)
+        if self.cat.currentText() == 'Favorites':
+            self.fill()
 
     def enter(self):
         t = self.entry.text().strip()
@@ -252,11 +297,16 @@ class ColorsPanel(QWidget):
         g.addWidget(button('⇅ swap', lambda: ed.set_colors(fg=ed.bg, bg=ed.fg), 'Swap colors (X)'), 0, 3, 2, 1)
         g.setColumnStretch(1, 1)
         lay.addLayout(g)
+        self.settings = QSettings('ascii-studio', 'ascii-studio')
+        self.loaded = {}  # palettes read from .gpl files this session
         self.pal = QComboBox()
-        self.pal.addItems(['ANSI 16', 'xterm 256'])
+        self.pal.addItems([*palettes.PRESETS, 'Custom'])
         self.grid = PaletteGrid(ed)
-        self.pal.currentIndexChanged.connect(lambda i: self.grid.set_palette(ANSI16 if i == 0 else XTERM256))
+        self.pal.currentTextChanged.connect(self.show_palette)
         lay.addWidget(self.pal)
+        lay.addWidget(row(button('Add FG', self.add_fg, 'Add the foreground color to the Custom palette'),
+                          button('Load…', self.load_gpl, 'Load a GIMP .gpl palette'),
+                          button('Save…', self.save_gpl, 'Save this palette as a GIMP .gpl file')))
         lay.addWidget(self.grid, 0, Qt.AlignHCenter)
         lay.addWidget(QLabel('Left click: FG · Right click: BG'))
         self.masks = {}
@@ -272,6 +322,54 @@ class ColorsPanel(QWidget):
         lay.addStretch()
         ed.stateChanged.connect(self.sync)
         self.sync()
+
+    def custom(self):
+        v = self.settings.value('customPalette', '', type=str)
+        try:
+            return [int(h, 16) & 0xffffff for h in v.split(',')[:palettes.MAX_COLORS] if h]
+        except ValueError:
+            return []
+
+    def palette(self, name):
+        return self.custom() if name == 'Custom' else self.loaded.get(name) or palettes.PRESETS.get(name, [])
+
+    def show_palette(self, name):
+        self.grid.set_palette(self.palette(name))
+
+    def add_fg(self):
+        if self.ed.fg is None:
+            self.ed.message.emit('Default foreground has no color to add')
+            return
+        c = self.custom()
+        if self.ed.fg not in c and len(c) < palettes.MAX_COLORS:
+            self.settings.setValue('customPalette', ','.join(f'{x:06x}' for x in [*c, self.ed.fg]))
+        self.pal.setCurrentText('Custom')
+        self.show_palette('Custom')
+
+    def load_gpl(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Load palette', '', 'GIMP palette (*.gpl)')
+        if not path:
+            return
+        try:
+            with open(path, 'rb') as f:
+                name, colors = palettes.parse_gpl(f.read(palettes.MAX_BYTES + 1))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, 'Load palette', f'Could not load palette:\n{e}')
+            return
+        if self.pal.findText(name) < 0:
+            self.pal.insertItem(self.pal.count() - 1, name)
+        self.loaded[name] = colors
+        self.pal.setCurrentText(name)
+        self.show_palette(name)
+
+    def save_gpl(self):
+        path, _ = QFileDialog.getSaveFileName(self, 'Save palette', '', 'GIMP palette (*.gpl)')
+        if path:
+            try:
+                with open(path, 'wb') as f:
+                    f.write(palettes.to_gpl(self.pal.currentText(), self.grid.colors))
+            except OSError as e:
+                QMessageBox.warning(self, 'Save palette', f'Could not save palette:\n{e}')
 
     def choose(self, which):
         cur = getattr(self.ed, which)
