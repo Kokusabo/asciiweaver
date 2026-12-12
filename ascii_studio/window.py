@@ -8,9 +8,9 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication,
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
                                QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
-from . import draw, fileio, interact_export, stamps, table, theme
+from . import draw, fileio, guide, interact_export, stamps, table, theme
 from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll, with_rulers
-from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ReplaceDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
+from .dialogs import (BannerDialog, CommandPalette, GuideDialog, PreferencesDialog, ReplaceDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
                       TableDialog, TextBoxDialog, TranscribeDialog, TweenDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
@@ -75,6 +75,7 @@ class MainWindow(QMainWindow):
         self.build_menus()
         self.build_toolbars()
         self.build_status()
+        self.apply_guide()
         ed.undo_group.cleanChanged.connect(self.update_title)
         ed.message.connect(lambda m: self.statusBar().showMessage(m, 4000))
         ed.textBoxRequested.connect(self.text_box)
@@ -218,6 +219,20 @@ class MainWindow(QMainWindow):
     def palette(self):
         dlg = CommandPalette(self, self.actions_)
         if dlg.exec() and dlg.chosen:
+            dlg.chosen.trigger()
+
+    def apply_guide(self):
+        for a in self.actions_:
+            text = guide.entry(a.objectName())[1]
+            a.setToolTip(f'{plain(a.text())} — {text}' if text else plain(a.text()))
+            a.setStatusTip(text)
+        for d in self.docks.values():
+            d.toggleViewAction().setStatusTip(f'Show or hide the {d.windowTitle()} panel.')
+
+    def feature_guide(self, topic=None):
+        dlg = GuideDialog(self, self.actions_, topic)
+        if dlg.exec() and dlg.chosen:
+            self.show_start(False)
             dlg.chosen.trigger()
 
     def apply_shortcuts(self):
@@ -418,7 +433,7 @@ class MainWindow(QMainWindow):
         st = add(Qt.RightDockWidgetArea, 'Stamps', 'stamps', self.stamps)
         self.tabifyDockWidget(layers, st)
         layers.raise_()
-        rl = add(Qt.RightDockWidgetArea, 'Rules', 'rules', RulesPanel(ed))
+        rl = add(Qt.RightDockWidgetArea, 'Rules', 'rules', RulesPanel(ed, lambda: self.feature_guide('How rules work'), lambda: self.by_name['Interactive Play'].trigger()))
         self.tabifyDockWidget(layers, rl)
         layers.raise_()
         pv = add(Qt.RightDockWidgetArea, 'Preview', 'preview', PreviewPanel(ed))
@@ -557,6 +572,7 @@ class MainWindow(QMainWindow):
 
         m = mb.addMenu('&Help')
         m.addAction(a('&Keyboard Shortcuts', lambda: ShortcutsDialog(self, self.actions_).exec(), 'F1'))
+        m.addAction(a('Feature &Guide…', lambda: self.feature_guide()))
         m.addAction(a('&About', lambda: QMessageBox.about(
             self, APP, f'<b>{APP}</b><br>ASCII / ANSI art, diagrams, banners, particles and animation.')))
 
@@ -951,6 +967,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP, f'Could not open template:\n{e}')
             return False
         self.add_tab(self.ed.add_session(doc))
+        if doc.rules:
+            self.statusBar().showMessage('Press F5 to play', 15000)
         return True
 
     def toggle_interactive(self):

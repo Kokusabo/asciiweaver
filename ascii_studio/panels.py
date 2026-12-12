@@ -976,14 +976,23 @@ class NavigatorPanel(QWidget):
 class RulesPanel(QWidget):
     """The document's When/Do rules. Every change goes through doc_op, so it is undoable."""
 
-    def __init__(self, ed):
+    def __init__(self, ed, help=None, play=None):
         super().__init__()
         self.ed = ed
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 4, 4, 4)
+        intro = QLabel('When something happens (mouse, click, timer, key), do something to a layer.')
+        intro.setWordWrap(True)
+        top = QHBoxLayout()
+        top.addWidget(intro, 1)
+        if help:
+            top.addWidget(button('?', help, 'How rules work'))
+        lay.addLayout(top)
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(lambda _: self.edit())
         lay.addWidget(self.list, 1)
+        if play:
+            lay.addWidget(button('▶ Play Interactive (F5)', play, 'Try the rules: move the mouse over the canvas'))
         lay.addWidget(row(button('Add', self.add), button('Edit', self.edit), button('Delete', self.delete),
                           button('Up', lambda: self.move(-1)), button('Down', lambda: self.move(1))))
         ed.structureChanged.connect(self.refresh)

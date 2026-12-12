@@ -2,14 +2,14 @@
 import os
 import re
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QPalette
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QHeaderView, QKeySequenceEdit, QLabel, QLineEdit,
-                               QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
-                               QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                               QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea,
+                               QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import animate, convert, draw, interact, table
+from . import animate, convert, draw, guide, interact, table
 from .canvas import GridView
 from .model import Grid, Tag
 
@@ -227,6 +227,34 @@ def plain(text):
     return text.replace('&', '')
 
 
+class TwoLine(QStyledItemDelegate):
+    """Item text over a dimmer description (UserRole + 1)."""
+
+    def sizeHint(self, option, index):
+        return QSize(super().sizeHint(option, index).width(), option.fontMetrics.height() * 2 + 6)
+
+    def paint(self, p, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        name, opt.text = opt.text, ''
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, p, opt.widget)
+        r = style.subElementRect(QStyle.SE_ItemViewItemText, opt, opt.widget).adjusted(2, 2, 0, 0)
+        group = QPalette.Normal if opt.state & QStyle.State_Enabled else QPalette.Disabled
+        fg = opt.palette.color(group, QPalette.HighlightedText if opt.state & QStyle.State_Selected else QPalette.Text)
+        fm = opt.fontMetrics
+        p.save()
+        p.setPen(fg)
+        p.drawText(r.x(), r.y() + fm.ascent(), name)
+        fg.setAlpha(150)
+        p.setPen(fg)
+        small = p.font()
+        small.setPointSizeF(small.pointSizeF() * 0.85)
+        p.setFont(small)
+        p.drawText(r.x(), r.y() + fm.height() + fm.ascent() - 1, fm.elidedText(index.data(Qt.UserRole + 1) or '', Qt.ElideRight, r.width()))
+        p.restore()
+
+
 class CommandPalette(QDialog):
     """Ctrl+K: type words, Enter runs the first match."""
 
@@ -246,6 +274,7 @@ class CommandPalette(QDialog):
         self.tree.setHeaderHidden(True)
         self.tree.setRootIsDecorated(False)
         self.tree.setColumnCount(2)
+        self.tree.setItemDelegateForColumn(0, TwoLine(self.tree))
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tree.itemActivated.connect(lambda it, _c: self.run(it))
         self.tree.itemClicked.connect(lambda it, _c: self.run(it))
@@ -261,6 +290,7 @@ class CommandPalette(QDialog):
             if all(w in name.lower() for w in words):
                 it = QTreeWidgetItem([name, a.shortcut().toString(QKeySequence.NativeText)])
                 it.setData(0, Qt.UserRole, a)
+                it.setData(0, Qt.UserRole + 1, guide.entry(a.objectName())[1])
                 it.setDisabled(not a.isEnabled())
                 self.tree.addTopLevelItem(it)
         if self.tree.topLevelItemCount():
@@ -280,6 +310,87 @@ class CommandPalette(QDialog):
             QApplication.sendEvent(self.tree, ev)
         else:
             super().keyPressEvent(ev)
+
+
+class GuideDialog(QDialog):
+    """Help > Feature Guide: search and browse what every action does. Try it runs the action (self.chosen)."""
+
+    def __init__(self, parent, actions, topic=None):
+        super().__init__(parent)
+        self.setWindowTitle('Feature Guide')
+        self.resize(900, 520)
+        self.chosen = None
+        self.entries = [dict(title=t, cat='Concepts', text=x, action=None, keys='') for t, x in guide.TOPICS.items()]
+        for a in actions:
+            cat, text = guide.entry(a.objectName())
+            if plain(a.text()).strip():
+                self.entries.append(dict(title=plain(a.text()), cat=cat, text=text, action=a, keys=a.shortcut().toString(QKeySequence.NativeText)))
+        lay = QVBoxLayout(self)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('Search features…  e.g. "flip", "export", "mouse"')
+        self.search.textChanged.connect(self.filter)
+        lay.addWidget(self.search)
+        body = QHBoxLayout()
+        lay.addLayout(body, 1)
+        self.cats = QListWidget()
+        self.cats.setFixedWidth(160)
+        self.cats.addItems(['All'] + list(dict.fromkeys(e['cat'] for e in self.entries)))
+        self.cats.currentRowChanged.connect(lambda _: self.filter())
+        body.addWidget(self.cats)
+        self.results = QListWidget()
+        self.results.currentRowChanged.connect(self.show_entry)
+        body.addWidget(self.results, 1)
+        side = QVBoxLayout()
+        body.addLayout(side, 1)
+        self.title, self.keys, self.text = QLabel(), QLabel(), QLabel()
+        self.title.setObjectName('heading')
+        self.title.setWordWrap(True)
+        self.keys.setObjectName('hint')
+        self.text.setWordWrap(True)
+        self.text.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.try_btn = QPushButton('Try it')
+        self.try_btn.clicked.connect(self.try_it)
+        for w in (self.title, self.keys):
+            side.addWidget(w)
+        side.addWidget(self.text, 1)
+        side.addWidget(self.try_btn)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.cats.setCurrentRow(0)
+        if topic:
+            self.select(topic)
+        self.search.setFocus()
+
+    def filter(self, _=None):
+        words = self.search.text().lower().split()
+        cat = self.cats.currentItem().text() if self.cats.currentItem() else 'All'
+        hits = [e for e in self.entries if cat in ('All', e['cat']) and all(w in (e['title'] + ' ' + e['text']).lower() for w in words)]
+        self.shown = sorted(hits, key=lambda e: not all(w in e['title'].lower() for w in words))  # title matches first
+        self.results.clear()
+        for e in self.shown:
+            self.results.addItem(e['title'])
+        self.results.setCurrentRow(0)
+        self.show_entry(0 if self.shown else -1)
+
+    def select(self, title):
+        self.search.clear()
+        self.cats.setCurrentRow(0)
+        self.results.setCurrentRow(next((i for i, e in enumerate(self.shown) if e['title'] == title), 0))
+
+    def show_entry(self, i):
+        e = self.shown[i] if 0 <= i < len(self.shown) else None
+        self.title.setText(e['title'] if e else 'No matches')
+        self.keys.setText(('Shortcut: ' + e['keys']) if e and e['keys'] else '')
+        self.text.setText(e['text'] if e else 'Try another word.')
+        self.try_btn.setVisible(bool(e and e['action']))
+        self.try_btn.setEnabled(bool(e and e['action'] and e['action'].isEnabled()))
+
+    def try_it(self):
+        e = self.shown[self.results.currentRow()]
+        if e['action'] and e['action'].isEnabled():
+            self.chosen = e['action']
+            self.accept()
 
 
 class PreferencesDialog(QDialog):
@@ -754,9 +865,17 @@ class RuleDialog(QDialog):
             lab = QLabel(self.LABELS[k])
             form.addRow(lab, w)
             self.rows[k] = (lab, w)
+        self.preview = QLabel()
+        self.preview.setObjectName('hint')
+        self.preview.setWordWrap(True)
+        lay.addWidget(self.preview)
         ok_cancel(self, lay)
         self.trigger.currentTextChanged.connect(self.sync)
         self.action.currentTextChanged.connect(self.sync)
+        for w in (self.target, *self.w.values()):
+            for sig in ('currentTextChanged', 'valueChanged', 'textChanged'):
+                if hasattr(w, sig):
+                    getattr(w, sig).connect(self.sync)
         self.sync()
 
     def shown(self):
@@ -769,6 +888,7 @@ class RuleDialog(QDialog):
                 w.setVisible(k in shown)
         for w in self.target_row:
             w.setVisible(self.action.currentText() in self.NEEDS_TARGET)
+        self.preview.setText(interact.explain(self.rule()))
 
     def rule(self):
         params = {}

@@ -26,6 +26,24 @@ def describe(r):
     return f'When {when} → {what}' + (f' {obj}' if obj else '') + (f' "{p["text"]}"' if r['action'] == 'set_text' else '')
 
 
+def explain(r):
+    """One plain-English sentence for a rule, shown live in the rule editor."""
+    p, t = r.get('params', {}), r.get('target') or '(no layer)'
+    ms = p.get('ms', 1000)
+    area = f'the region at ({p.get("x", 0)},{p.get("y", 0)}) sized {p.get("w", 1)}x{p.get("h", 1)}'
+    when = {'start': 'play starts', 'timer': f'every {ms / 1000:g} seconds', 'mouse_move': 'the mouse moves',
+            'hover': f'the mouse enters {area}', 'click': f'you click {area}',
+            'key': f'you press "{p.get("key", "")}"'}.get(r['trigger'], r['trigger'])
+    what = {'look_at': f'the layer {t} looks at the cursor (up to {p.get("radius", 2)} cells)' if not p.get('tag')
+            else f'the layer {t} shows the frame of tag "{p["tag"]}" that faces the cursor',
+            'follow': f'the layer {t} follows the cursor (lag {p.get("lag", 0.5):g})',
+            'play_tag': f'the frame tag "{p.get("tag", "")}" plays', 'show_layer': f'the layer {t} appears',
+            'hide_layer': f'the layer {t} disappears', 'toggle_layer': f'the layer {t} appears or disappears',
+            'set_text': f'the layer {t} shows "{p.get("text", "")}" at ({p.get("tx", 0)},{p.get("ty", 0)})',
+            'goto_frame': f'the picture jumps to frame {p.get("frame", 0) + 1}'}.get(r['action'], r['action'])
+    return f'{when[0].upper() + when[1:]}, {what}.' if r['trigger'] == 'timer' else f'When {when}, {what}.'
+
+
 class Runtime:
     def __init__(self, doc):
         self.doc, self.rules = doc, doc.rules

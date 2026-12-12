@@ -854,9 +854,24 @@ class TestInteract(unittest.TestCase):
     def test_eye_template_pupil_moves(self):
         d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
         rt = interact.Runtime(d)
-        pos = lambda g: next(i % g.w for i, c in enumerate(g.cells) if c[0] == '@')
-        self.assertEqual(pos(rt.event('move', x=0, y=5)) + 2, pos(rt.event('move', x=39, y=5)) - 2)
-        self.assertEqual([l.name for l in d.layers], ['Hint', 'Eye', 'Pupil'])
+        pupil = lambda g: min(i % g.w for i, c in enumerate(g.cells) if c[2] == 0x0a0a16 and i % g.w < g.w // 2)
+        self.assertEqual(pupil(rt.event('move', x=0, y=8)) + 4, pupil(rt.event('move', x=59, y=8)))
+        self.assertEqual([l.name for l in d.layers], ['Backdrop', 'Eyes', 'Iris', 'PupilL', 'PupilR', 'Lids', 'Hint', 'Bubble'])
+        self.assertFalse(d.layers[7].visible)
+
+    def test_eye_template_blinks_while_looking(self):
+        d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
+        rt = interact.Runtime(d)
+        rest = rt.event('move', x=59, y=8).cells
+        rt.event('tick', dt=3500)                                 # the timer rule starts the blink tag
+        rt.event('tick', dt=70)
+        closed = rt.event('move', x=0, y=8)
+        self.assertEqual(rt.f, 2)
+        self.assertNotEqual(closed.cells, rest)
+        self.assertEqual(rt.off[3], (-2, 0))                      # the pupil layer still tracks the cursor mid-blink
+        rt.event('tick', dt=200)
+        self.assertEqual(rt.f, 4)                                 # lids open again and hold until the next blink
+        self.assertEqual(sum(c[2] == 0x0a0a16 for c in rt.grid().cells), sum(c[2] == 0x0a0a16 for c in rest))
 
     def test_rules_in_format_v2(self):
         d = self.pupil_doc(rule('hover', 'look_at', 'Pupil', x=1, y=2, w=3, h=4, radius=2),
@@ -944,11 +959,30 @@ class TestInteract(unittest.TestCase):
             b.event(kind, **kw)
             self.assertEqual(self.norm(b.cells()), want, (kind, kw))
 
+    def test_python_export_matches_runtime_on_eye_demo(self):  # a playing tag, timer and look_at layers together
+        d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
+        ns = {'__name__': 'x'}
+        exec(compile(interact_export.export_interactive_py(d), 'e.py', 'exec'), ns)
+        a, b = interact.Runtime(d), ns['Runtime'](ns['D'])
+        evs = [('move', {'x': 50, 'y': 3}), ('tick', {'dt': 3500}), ('tick', {'dt': 70}), ('move', {'x': 2, 'y': 12}),
+               ('tick', {'dt': 90}), ('click', {'x': 5, 'y': 5}), ('tick', {'dt': 250}), ('tick', {'dt': 250})]
+        for kind, kw in evs:
+            want = self.norm(a.event(kind, **kw).cells)
+            b.event(kind, **kw)
+            self.assertEqual(self.norm(b.cells()), want, (kind, kw))
+
     def test_html_export_matches_runtime(self):
+        self.check_html(self.demo_doc(), self.EVENTS)
+
+    def test_html_export_matches_runtime_on_eye_demo(self):
+        d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
+        self.check_html(d, [('move', {'x': 50, 'y': 3}), ('tick', {'dt': 3500}), ('tick', {'dt': 70}), ('move', {'x': 2, 'y': 12}),
+                            ('tick', {'dt': 90}), ('click', {'x': 5, 'y': 5}), ('tick', {'dt': 250}), ('tick', {'dt': 250})])
+
+    def check_html(self, d, events):
         import shutil
         if not shutil.which('node'):
             self.skipTest('node not installed')
-        d = self.demo_doc()
         html = interact_export.export_interactive_html(d)
         js = re.search(r'<script>(.*)</script>', html, re.S).group(1)
         blob = re.search(r'id="d">(.*?)</script>', html, re.S).group(1)
@@ -958,7 +992,7 @@ class TestInteract(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         try:
             paths = []
-            for name, text in (('run.js', runner), ('code.js', js), ('blob.json', blob), ('ev.json', json.dumps(self.EVENTS))):
+            for name, text in (('run.js', runner), ('code.js', js), ('blob.json', blob), ('ev.json', json.dumps(events))):
                 paths.append(os.path.join(tmp, name))
                 with open(paths[-1], 'w') as f:
                     f.write(text)
@@ -967,7 +1001,7 @@ class TestInteract(unittest.TestCase):
         finally:
             shutil.rmtree(tmp)
         a = interact.Runtime(d)
-        for (kind, kw), got in zip(self.EVENTS, out):
+        for (kind, kw), got in zip(events, out):
             self.assertEqual(self.norm(got), self.norm(a.event(kind, **kw).cells), (kind, kw))
 
 

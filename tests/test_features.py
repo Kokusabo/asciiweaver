@@ -1,5 +1,6 @@
 """One focused test per v1 feature (offscreen GUI), plus fuzz tests for every loader."""
 import atexit
+import contextlib
 import gzip
 import json
 import os
@@ -26,8 +27,9 @@ from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButt
 
 app = QApplication.instance() or QApplication([])
 
-from ascii_studio import convert, draw, fileio, interact, palettes, panels, particles, theme, window
+from ascii_studio import convert, draw, fileio, guide, interact, palettes, panels, particles, theme, window
 from ascii_studio.canvas import GridView
+from ascii_studio.dialogs import CommandPalette
 from ascii_studio.dialogs import BannerDialog, TranscribeDialog
 from ascii_studio.model import EMPTY, Document, Grid, Tag, composite
 from ascii_studio.window import MainWindow
@@ -1551,7 +1553,7 @@ class TestB5(Base):
         return self.w.docks['rules'].widget()
 
     def edit_with(self, method, rule=None):
-        with mock.patch.object(panels.RuleDialog, 'exec', lambda s: 1), \
+        with mock.patch.object(panels.RuleDialog, 'exec', lambda s: 1), mock.patch.object(panels.RuleDialog, 'sync', lambda s: None), \
                 mock.patch.object(panels.RuleDialog, 'rule', lambda s: rule):
             getattr(self.panel(), method)()
 
@@ -1621,18 +1623,18 @@ class TestB5(Base):
         self.assertFalse(w.tabs.isEnabled())
         self.assertFalse(w.by_name['Save'].isEnabled())
         xs = []
-        for cx in (0, 39):
-            self.move(cx, 5)
-            xs.append(next(i % doc.w for i, ch in enumerate(c.rt_grid.cells) if ch[0] == '@'))
+        for cx in (0, 59):
+            self.move(cx, 8)
+            xs.append(min(i % doc.w for i, ch in enumerate(c.rt_grid.cells) if ch[2] == 0x0a0a16 and i % doc.w < doc.w // 2))
         self.assertEqual(xs[1] - xs[0], 4)                           # radius 2 on each side of the rest position
-        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(5, 5))   # click rule toggles the hint layer
-        self.assertFalse(c.rt.vis[0])
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(5, 5))   # click rule toggles the speech bubble
+        self.assertTrue(c.rt.vis[7])
         QTest.keyClick(c, Qt.Key_P)                                   # tool shortcut must not fire during play
         self.assertEqual(w.tools['pencil'].name, ed.tool.name)
         QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(80, 80))
         self.assertFalse(undo.canUndo())
         self.assertEqual(before, [[list(g.cells) for g in f.grids] for f in doc.frames])
-        self.assertTrue(doc.layers[0].visible)
+        self.assertFalse(doc.layers[7].visible)
         QTest.keyClick(c, Qt.Key_Escape)
         self.assertIsNone(c.rt)
         self.assertFalse(c.rt_timer.isActive())
@@ -1664,9 +1666,9 @@ class TestB5(Base):
         btn = next(b for b in self.w.start.findChildren(QPushButton) if 'Interactive eye demo' in b.text())
         btn.click()
         self.assertEqual(self.w.tabs.count(), n + 1)
-        self.assertEqual(len(self.ed.doc.rules), 2)
+        self.assertEqual(len(self.ed.doc.rules), 4)
         self.assertEqual(self.w.stack.currentIndex(), 1)              # left the start screen
-        self.assertEqual(self.panel().list.count(), 2)
+        self.assertEqual(self.panel().list.count(), 4)
 
     def test_navigator_follows_tabs(self):
         nav = self.w.docks['navigator'].widget()
@@ -1677,6 +1679,99 @@ class TestB5(Base):
         self.assertEqual(colors(), 1)
         self.w.tabs.setCurrentIndex(1)
         self.assertGreater(colors(), 1)
+
+
+class TestGuide(Base):
+    @contextlib.contextmanager
+    def open_guide(self, then):
+        """Open the guide with exec() replaced by `then(dialog)`, which returns the exec result."""
+        seen = []
+        with mock.patch.object(window.GuideDialog, 'exec', lambda d: (seen.append(d), then(d))[1]):
+            yield
+
+    def test_every_action_is_described(self):
+        names = {a.objectName() for a in self.w.actions_}
+        self.assertEqual(names - set(guide.GUIDE), set(), 'add a line to ascii_studio/guide.py')
+        self.assertEqual(set(guide.GUIDE) - names, set(), 'stale guide entry')
+        for a in self.w.actions_:
+            text = guide.GUIDE[a.objectName()][1]
+            self.assertGreater(len(text), 15, a.objectName())
+            self.assertEqual(a.statusTip(), text)
+            self.assertIn(text, a.toolTip())
+        self.assertTrue(all(d.toggleViewAction().statusTip() for d in self.w.docks.values()))
+
+    def test_search_and_categories(self):
+        dlg = window.GuideDialog(self.w, self.w.actions_)
+        titles = lambda: [e['title'] for e in dlg.shown]
+        self.assertGreater(len(titles()), 120)
+        dlg.search.setText('flip')
+        self.assertEqual(titles()[:2], ['Flip Horizontal', 'Flip Vertical'])      # title matches first, then description matches
+        self.assertGreater(len(titles()), 2)
+        self.assertEqual(dlg.title.text(), 'Flip Horizontal')
+        self.assertIn('Ctrl+Shift+H', dlg.keys.text())
+        dlg.search.setText('zzzz')
+        self.assertEqual((titles(), dlg.title.text()), ([], 'No matches'))
+        self.assertTrue(dlg.try_btn.isHidden())
+        dlg.search.clear()
+        dlg.cats.setCurrentRow([dlg.cats.item(i).text() for i in range(dlg.cats.count())].index('Concepts'))
+        self.assertEqual(titles(), ['How rules work', 'Layers', 'Frames and tags', 'Exporting for websites'])
+        self.assertTrue(dlg.try_btn.isHidden())                       # a topic has nothing to run
+
+    def test_try_it_runs_the_action(self):
+        n = len(self.ed.doc.layers)
+        self.w.show_start(True)
+        with self.open_guide(lambda d: (d.search.setText('add layer'), d.try_btn.click(), d.result())[2]):
+            self.w.by_name['Feature Guide…'].trigger()
+        self.assertEqual(len(self.ed.doc.layers), n + 1)
+        self.assertNotEqual(self.w.stack.currentWidget(), self.w.start)   # it also left the start screen
+        with self.open_guide(lambda d: 0):                         # closing without Try it does nothing
+            self.w.by_name['Feature Guide…'].trigger()
+        self.assertEqual(len(self.ed.doc.layers), n + 1)
+
+    def test_palette_shows_descriptions(self):
+        pal = CommandPalette(self.w, self.w.actions_)
+        pal.filter('add layer')
+        self.assertEqual(pal.tree.topLevelItem(0).data(0, Qt.UserRole + 1), guide.GUIDE['Add Layer'][1])
+        pal.show()
+        pal.tree.grab()                                                # the delegate paints without error
+
+    def test_rules_help_start_button_and_rule_preview(self):
+        got = []
+        btn = next(b for b in self.w.docks['rules'].widget().findChildren(panels.QToolButton) if b.text() == '?')
+        with self.open_guide(lambda d: (got.append(d.title.text()), 0)[1]):
+            btn.click()
+        self.assertEqual(got, ['How rules work'])
+        self.assertIn('When something happens', self.w.docks['rules'].widget().findChildren(panels.QLabel)[0].text())
+        got.clear()
+        self.w.show_start(True)
+        b = next(b for b in self.w.start.findChildren(QPushButton) if 'feature guide' in b.text())
+        with self.open_guide(lambda d: (got.append(1), 0)[1]):
+            b.click()
+        self.assertEqual(got, [1])
+        from ascii_studio.dialogs import RuleDialog
+        d = RuleDialog(self.w, self.ed.doc)
+        self.assertEqual(d.preview.text(), 'When the mouse moves, the layer Background looks at the cursor (up to 2 cells).')
+        d.w['radius'].setValue(5)
+        d.trigger.setCurrentText('timer')
+        d.w['ms'].setValue(3500)
+        d.action.setCurrentText('toggle_layer')
+        self.assertEqual(d.preview.text(), 'Every 3.5 seconds, the layer Background appears or disappears.')
+
+    def test_eye_plays_with_real_mouse_input(self):  # user report: the pupil did not move
+        w, c = self.w, self.c
+        self.assertTrue(w.open_template('eye-follows-cursor'))
+        self.assertEqual(w.statusBar().currentMessage(), 'Press F5 to play')
+        play = next(b for b in w.docks['rules'].widget().findChildren(panels.QToolButton) if 'Play Interactive' in b.text())
+        play.click()
+        self.assertIsNotNone(c.rt)
+        at = lambda x, y: QTest.mouseMove(c, QPoint(int((x + .5) * c.cw), int((y + .5) * c.chh)))
+        at(0, 8)
+        left = c.rt.off[3]
+        at(59, 8)
+        self.assertNotEqual(c.rt.off[3], left)
+        self.assertEqual(c.rt.off[3][0] - left[0], 4)
+        QTest.keyClick(c, Qt.Key_Escape)
+        self.assertIsNone(c.rt)
 
 
 if __name__ == '__main__':

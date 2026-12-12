@@ -2,7 +2,9 @@
 
 A desktop studio for ASCII and ANSI art: draw, convert images and GIFs into text, animate, generate particle effects, and build **interactive ASCII animations** that you can export as HTML/JS, Python or C#.
 
-![Start screen](docs/start.png)
+![The eye follows the cursor and blinks](docs/eye.gif)
+
+![Editor with colorful art, frames and layers](docs/hero.png)
 
 ## Features
 
@@ -13,12 +15,21 @@ A desktop studio for ASCII and ANSI art: draw, convert images and GIFs into text
 - **Animation:** layers, frames, onion skin, frame tags with loop or ping-pong, a preview window, and tweening (move, slide, fade, typewriter).
 - **Particles:** fire, smoke, rain, snow, sparks, explosion, matrix rain and more. Preview them live, then bake them into frames.
 - **Interactive:** "When … Do …" rules, such as an eye that follows the cursor or clickable regions. Try them in Interactive Play (F5).
+- **Feature Guide:** Help → Feature Guide… explains every tool in plain English, with search and a "Try it" button; the same text shows in tooltips and the command palette.
 - **Workspace:** tabs, a command palette (Ctrl+K), autosave with crash recovery, editable shortcuts, saved panel layouts, and 4 themes.
 - **Export:** TXT, ANSI, HTML, PNG, GIF, APNG, sprite sheet, HTML player, terminal player, and interactive HTML/JS, Python (curses) or C#.
 
-| Interactive eye | Flowchart template |
+| Start screen | Transcribe (half-block color) |
 |---|---|
-| ![Interactive eye](docs/interactive-eye.png) | ![Flowchart](docs/flowchart.png) |
+| ![Start screen](docs/start.png) | ![Transcribe](docs/transcribe.png) |
+
+| Particles | Feature Guide |
+|---|---|
+| ![Particles](docs/particles.png) | ![Feature Guide](docs/guide.png) |
+
+## How interactive rules work
+
+A rule reads **When** something happens (mouse move, hover, click, key, timer), **Do** an action (look at the cursor, follow, play a frame tag, show/hide/toggle a layer, set text, go to a frame), and the **layer** it acts on. The eye demo uses a `mouse_move` → `look_at` rule per pupil layer, a `timer` → `play_tag "blink"` rule, and a `click` → `toggle_layer` rule for the speech bubble. Open File → New from Template → eye-follows-cursor, press **F5** (a banner on the canvas confirms Play is running), and move the mouse. Esc stops. Playing never changes your drawing.
 
 ## Install and run
 

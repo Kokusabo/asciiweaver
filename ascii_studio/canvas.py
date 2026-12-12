@@ -236,6 +236,10 @@ class CanvasWidget(QWidget):
         cw, chh = self.cw, self.chh
         if self.rt:
             paint_grid(p, self.rt_grid, cw, chh, self.ink, cols, rows)
+            p.setFont(QFont(self.font().family(), 10, QFont.Bold))
+            p.fillRect(0, 0, self.width(), 24, QColor(255, 176, 0))
+            p.setPen(QColor(20, 20, 20))
+            p.drawText(8, 17, '▶ Interactive Play — move your mouse · Esc to stop')
             return
         if self.onion and len(doc.frames) > 1:
             for fi, col in ((ed.frame - 1, QColor(255, 80, 80, 90)), (ed.frame + 1, QColor(80, 140, 255, 90))):
