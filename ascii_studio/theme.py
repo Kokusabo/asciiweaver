@@ -45,10 +45,12 @@ QTabBar::tab {{ background: {window}; border: 1px solid {mid}; padding: 4px 12px
     border-top-right-radius: 6px; }}
 QTabBar::tab:selected {{ background: {mid}; color: {accent}; }}
 QScrollArea {{ border: none; }}
-QFrame#card {{ background: {base}; border: 1px solid {mid}; border-radius: 12px; }}
-QLabel#heading {{ color: {accent}; font-size: 15px; font-weight: bold; }}
+QFrame#card {{ background: {base}; border: 1px solid {mid}; border-radius: 0; }}
+QLabel#heading {{ color: {accent}; font-size: 20px; font-family: "3270 Nerd Font", "IBM 3270", "DejaVu Sans Mono", monospace; }}
 QLabel#hint {{ color: {accent2}; }}
-QPushButton#big {{ text-align: left; padding: 9px 14px; font-size: 14px; }}
+QPushButton#big {{ text-align: left; padding: 9px 14px; font-size: 18px; border-radius: 0; font-family: "3270 Nerd Font", "IBM 3270", "DejaVu Sans Mono", monospace; }}
+QFrame#card QListWidget, QFrame#card QComboBox {{ border-radius: 0; }}
+QPushButton#big:hover {{ background: {accent}; color: {base}; border-color: {accent}; }}
 '''
 
 
