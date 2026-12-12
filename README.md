@@ -36,7 +36,7 @@ A rule reads **When** something happens (mouse move, hover, click, key, timer), 
 Tested with Python 3.14 on Linux (X11). PySide6 also runs on macOS and Windows, but those platforms are untested.
 
 ```sh
-git clone <this repo>
+git clone https://github.com/Kokusabo/asciiweaver.git
 cd asciiweaver
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
