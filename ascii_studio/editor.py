@@ -1,8 +1,9 @@
 """Editor hub: document, undo stack, current tool/brush/selection. Tools and panels talk through this."""
 import copy
+import uuid
 
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QUndoCommand, QUndoStack
+from PySide6.QtGui import QUndoCommand, QUndoGroup, QUndoStack
 
 from . import draw, particles
 from .model import EMPTY, Document, Frame, Grid, Layer, apply_diff, composite, diff, is_opaque
@@ -47,6 +48,25 @@ DEFAULT_OPTS = dict(size=1, round=False, fill=False, box='none', line_mode='char
                     match='both', heads='end', density=6, ramp=draw.SHADE_RAMP)
 
 
+class Session:
+    """Everything that belongs to one document tab."""
+
+    def __init__(self, doc, path=None, sid=None, parent=None):
+        self.id = sid or uuid.uuid4().hex
+        self.doc, self.path = doc, path
+        self.undo = QUndoStack(parent)
+        self.frame = self.layer = 0
+        self.selection = None   # (x, y, w, h)
+        self.floating = None    # dict(x, y, w, h, cells, label)
+        # shortcut: emitters live in the session, not the .astudio file; add them to the format if users want them saved
+        self.emitters = []
+        self.emitter_index = -1
+
+
+def _per_session(name):
+    return property(lambda self: getattr(self.s, name), lambda self, v: setattr(self.s, name, v))
+
+
 class Editor(QObject):
     changed = Signal()           # cell content
     structureChanged = Signal()  # layers, frames, size
@@ -55,28 +75,57 @@ class Editor(QObject):
     textBoxRequested = Signal(int, int, int, int)
     emittersChanged = Signal()
 
+    doc, undo, path, frame, layer, selection, floating, emitters, emitter_index = map(
+        _per_session, 'doc undo path frame layer selection floating emitters emitter_index'.split())
+
     def __init__(self, doc=None):
         super().__init__()
-        self.doc = doc or Document()
-        self.undo = QUndoStack(self)
-        self.frame = 0
-        self.layer = 0
+        self.undo_group = QUndoGroup(self)
+        self.sessions = {}
+        self.s = None
+        self.add_session(doc or Document())
         self.tool = None
         self.ch, self.fg, self.bg = '#', None, None
         self.mask = {'ch': True, 'fg': True, 'bg': True}
         self.sym_x = self.sym_y = False
         self.opts = dict(DEFAULT_OPTS)
-        self.selection = None   # (x, y, w, h)
-        self.floating = None    # dict(x, y, w, h, cells, label)
         self.clipboard = None   # (w, h, cells)
-        # shortcut: emitters live in the editor, not the .astudio file; add them to the format if users want them saved
-        self.emitters = []
-        self.emitter_index = -1
         self.recent = []
         self._snap = None
         self._snap_grid = None
         self.hover = None       # last cell the mouse was over; where pastes land
         self.finishers = []     # callables that close pending tool sessions (text caret)
+
+    # ---- sessions (tabs) ----
+    def add_session(self, doc, path=None, sid=None):
+        s = Session(doc, path, sid, self)
+        self.sessions[s.id] = s
+        self.undo_group.addStack(s.undo)
+        self.switch(s)
+        return s
+
+    def switch(self, s):
+        if s is self.s:
+            return
+        if self.s:
+            self.flush()
+        self._snap = self._snap_grid = None
+        self.s = s
+        self.undo_group.setActiveStack(s.undo)
+        for sig in (self.structureChanged, self.changed, self.stateChanged, self.emittersChanged):
+            sig.emit()
+
+    def remove_session(self, s):
+        """Drop a session that is not the active one."""
+        del self.sessions[s.id]
+        self.undo_group.removeStack(s.undo)
+        s.undo.deleteLater()
+
+    def is_blank(self):
+        """An Untitled document nobody touched: opening something should reuse it."""
+        d = self.doc
+        return (not self.path and self.undo.isClean() and self.undo.count() == 0 and len(d.layers) == 1
+                and len(d.frames) == 1 and all(c == EMPTY for c in d.frames[0].grids[0].cells))
 
     # ---- access ----
     def grid(self):

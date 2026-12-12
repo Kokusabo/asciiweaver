@@ -99,14 +99,14 @@ def doc_from_dict(d):
     return doc
 
 
-def save_astudio(doc, path):
+def save_astudio(doc, path, mode=0o644):
     data = json.dumps(doc_to_dict(doc), separators=(',', ':')).encode()
     # unique temp file in the target dir (no predictable name to pre-plant as a symlink), then atomic replace
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix='.tmp')
     try:
         with os.fdopen(fd, 'wb') as raw, gzip.open(raw, 'wb') as f:
             f.write(data)
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)

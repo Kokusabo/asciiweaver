@@ -57,7 +57,8 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         self.ed.flush()  # a pending paste would make close() ask to save
-        self.ed.undo.setClean()
+        for s in self.ed.sessions.values():
+            s.undo.setClean()
         self.w.close()
         app.processEvents()
 

@@ -1,14 +1,17 @@
 """Main window: menus, docks, status bar, file handling, settings."""
 import os
+import re
+import time
 
-from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
-                               QStackedWidget, QToolBar, QUndoView)
+                               QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
 from . import fileio, theme
-from .canvas import CanvasWidget, export_gif, export_png, make_scroll
-from .dialogs import BannerDialog, ShortcutsDialog, SizeDialog, TextBoxDialog, TranscribeDialog
+from .canvas import DEFAULT_FONT, CanvasWidget, export_gif, export_png, make_scroll
+from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
+                      TextBoxDialog, TranscribeDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
 from .panels import CharsPanel, ParticlesPanel, ColorsPanel, LayersPanel, TimelinePanel, ToolOptionsPanel, dock
@@ -16,6 +19,13 @@ from .start import StartScreen
 from .tools import TOOLS
 
 APP = 'ASCII Studio'
+PREFS = dict(default_w=80, default_h=25, font=DEFAULT_FONT, autosave=5, grid=1, show_start=True)
+AUTOSAVE_NAME = re.compile(r'[0-9a-f]{32}\.astudio')  # leftover files are untrusted input: never build a path from anything else
+
+
+def autosave_dir():
+    state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+    return os.path.join(state, 'ascii-studio', 'autosave')
 MAX_IMPORT = 16 * 1024 * 1024
 OPEN_FILTER = 'All supported (*.astudio *.txt *.ans *.asc *.nfo *.diz);;ASCII Studio (*.astudio);;Text / ANSI (*.txt *.ans *.asc *.nfo *.diz);;All files (*)'
 TOOL_GLYPHS = {'select': '⬚', 'pencil': '✎', 'eraser': '⌫', 'line': '╱', 'rect': '▭', 'ellipse': '◯',
@@ -31,16 +41,24 @@ class MainWindow(QMainWindow):
         MainWindow.windows.append(self)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.settings = QSettings('ascii-studio', 'ascii-studio')
-        self.path = None
-        self.ed = ed = Editor()
+        self.ed = ed = Editor(Document(self.pref('default_w'), self.pref('default_h')))
         ed.setParent(self)
         self.canvas = CanvasWidget(ed)
-        self.canvas.family = self.settings.value('font', self.canvas.family)
-        self.canvas.update_metrics()
+        self.tabs = QTabBar(movable=True, expanding=False, documentMode=True)
+        self.editor_page = QWidget()
+        lay = QVBoxLayout(self.editor_page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.tabs)
+        lay.addWidget(make_scroll(self.canvas), 1)
         self.stack = QStackedWidget()
         self.start = StartScreen(self)
+        self.start.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)  # its cards must not set the window's minimum width
         self.stack.addWidget(self.start)
-        self.stack.addWidget(make_scroll(self.canvas))
+        self.stack.addWidget(self.editor_page)
+        self.autosave_timer = QTimer(self, timeout=self.autosave_now)
+        self.add_tab(ed.s)
+        self.tabs.currentChanged.connect(self.tab_changed)
         self.stack.setCurrentIndex(1)  # the editor is 'current' until show_start(True) switches
         self.setCentralWidget(self.stack)
         self.editor_state = None  # dock/toolbar layout saved while the start screen hides them
@@ -54,13 +72,16 @@ class MainWindow(QMainWindow):
         self.build_menus()
         self.build_toolbars()
         self.build_status()
-        ed.undo.cleanChanged.connect(self.update_title)
+        ed.undo_group.cleanChanged.connect(self.update_title)
         ed.message.connect(lambda m: self.statusBar().showMessage(m, 4000))
         ed.textBoxRequested.connect(self.text_box)
         ed.stateChanged.connect(self.update_status)
         ed.structureChanged.connect(self.update_status)
         self.canvas.hovered.connect(lambda x, y: self.pos_label.setText(f'{x},{y}'))
         self.canvas.zoomChanged.connect(lambda z: self.update_status())
+        self.default_keys = {a.objectName(): [k.toString() for k in a.shortcuts()] for a in self.actions_}
+        self.apply_prefs()
+        self.apply_shortcuts()
         self.set_tool('pencil')
         saved = self.settings.value('theme', theme.DEFAULT)
         self.set_theme({'light': 'Paper', 'dark': theme.DEFAULT}.get(saved, saved), save=False)  # pre-theme-picker values
@@ -71,9 +92,185 @@ class MainWindow(QMainWindow):
         if state is None or not self.restoreState(state):
             self.resizeDocks([self.docks['chars'], self.docks['layers']], [250, 470], Qt.Vertical)
         self.update_title()
-        if not (path and self.open_path(path)):
+        if not (path and self.open_path(path)) and self.pref('show_start'):
             self.show_start(True)
         self.canvas.setFocus()
+
+    path = property(lambda self: self.ed.path, lambda self, v: setattr(self.ed.s, 'path', v))
+
+    # ---- preferences ----
+    def pref(self, name):
+        d = PREFS[name]
+        return self.settings.value(name, d, type=type(d))
+
+    def apply_prefs(self):
+        self.canvas.family = self.pref('font')
+        self.canvas.grid_step = self.pref('grid')
+        self.canvas.update_metrics()
+        self.autosave_timer.stop()
+        if self.pref('autosave'):
+            self.autosave_timer.start(self.pref('autosave') * 60_000)
+
+    def preferences(self):
+        dlg = PreferencesDialog(self, {k: self.pref(k) for k in PREFS})
+        if dlg.exec():
+            for k, v in dlg.values().items():
+                self.settings.setValue(k, v)
+            for w in MainWindow.windows:
+                w.apply_prefs()
+
+    # ---- tabs ----
+    def add_tab(self, s):
+        i = self.tabs.addTab('')
+        self.tabs.setTabData(i, s.id)
+        x = QToolButton(text='✕', autoRaise=True, toolTip='Close tab')  # the stock close icon ignores the theme
+        x.clicked.connect(lambda: self.close_tab(next(j for j in range(self.tabs.count()) if self.tabs.tabData(j) == s.id)))
+        self.tabs.setTabButton(i, QTabBar.RightSide, x)
+        self.tabs.setCurrentIndex(i)
+        self.update_title()
+
+    def session_at(self, i):
+        return self.ed.sessions[self.tabs.tabData(i)]
+
+    def tab_changed(self, i):
+        if i >= 0:
+            self.ed.switch(self.session_at(i))
+            self.update_title()
+
+    def adopt(self, doc, path=None, sid=None):
+        """Show a document in a new tab, or in the current one when that is an untouched Untitled."""
+        ed = self.ed
+        ed.flush()
+        if ed.is_blank():
+            s = ed.s
+            ed.set_document(doc)
+            s.path = path
+            if sid:
+                del ed.sessions[s.id]
+                s.id = sid
+                ed.sessions[sid] = s
+                self.tabs.setTabData(self.tabs.currentIndex(), sid)
+            self.update_title()
+        else:
+            self.add_tab(ed.add_session(doc, path, sid))
+        return True
+
+    def close_tab(self, i):
+        s = self.session_at(i)
+        self.tabs.setCurrentIndex(i)  # maybe_save and save work on the active tab
+        if not self.maybe_save():
+            return False
+        if self.tabs.count() == 1:
+            self.add_tab(self.ed.add_session(Document(self.pref('default_w'), self.pref('default_h'))))
+        self.tabs.removeTab(i)  # the neighbour becomes active
+        self.ed.remove_session(s)
+        return True
+
+    # ---- autosave ----
+    def autosave_now(self):
+        d = autosave_dir()
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+            for s in self.ed.sessions.values():
+                if not s.undo.isClean():
+                    fileio.save_astudio(s.doc, os.path.join(d, s.id + '.astudio'), 0o600)
+        except OSError as e:
+            self.statusBar().showMessage(f'Autosave failed: {e}', 4000)
+
+    def drop_autosave(self, sid):
+        if AUTOSAVE_NAME.fullmatch(sid + '.astudio'):
+            try:
+                os.unlink(os.path.join(autosave_dir(), sid + '.astudio'))
+            except OSError:
+                pass
+
+    def leftovers(self):
+        """[(id, mtime)] of autosave files no open tab owns, newest first."""
+        live = {sid for w in MainWindow.windows for sid in w.ed.sessions}
+        d, out = autosave_dir(), []
+        try:
+            for n in os.listdir(d):
+                if AUTOSAVE_NAME.fullmatch(n) and n[:-8] not in live:
+                    out.append((n[:-8], os.stat(os.path.join(d, n)).st_mtime))
+        except OSError:
+            pass
+        return sorted(out, key=lambda t: -t[1])
+
+    def recover(self, sid):
+        if not AUTOSAVE_NAME.fullmatch(sid + '.astudio'):
+            return False
+        try:
+            doc = fileio.load_astudio(os.path.join(autosave_dir(), sid + '.astudio'))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, APP, f'Could not recover this file:\n{e}')
+            return False
+        self.adopt(doc, None, sid)
+        self.ed.undo.resetClean()  # it holds unsaved work: stay dirty until saved
+        self.update_title()
+        return True
+
+    # ---- command palette / shortcuts / layouts ----
+    def palette(self):
+        dlg = CommandPalette(self, self.actions_)
+        if dlg.exec() and dlg.chosen:
+            dlg.chosen.trigger()
+
+    def apply_shortcuts(self):
+        for a in self.actions_:
+            n = a.objectName()
+            keys = self.settings.value('shortcuts/' + n, type=str).split('|') if self.settings.contains('shortcuts/' + n) \
+                else self.default_keys[n]
+            a.setShortcuts([QKeySequence(k) for k in keys if k])
+
+    def edit_shortcuts(self):
+        rows = {a.objectName(): [k.toString() for k in a.shortcuts()] for a in self.actions_}
+        dlg = ShortcutEditor(self, rows, self.default_keys)
+        if dlg.exec():
+            for n, keys in dlg.current().items():
+                if keys == self.default_keys[n]:
+                    self.settings.remove('shortcuts/' + n)
+                else:
+                    self.settings.setValue('shortcuts/' + n, '|'.join(keys))
+            for w in MainWindow.windows:
+                w.apply_shortcuts()
+
+    def layout_names(self):
+        self.settings.beginGroup('layouts')
+        names = sorted(self.settings.childKeys())
+        self.settings.endGroup()
+        return names
+
+    def save_layout(self, name=None):
+        if name is None:
+            name, ok = QInputDialog.getText(self, 'Save Layout', 'Layout name:')
+            if not ok:
+                return
+        name = re.sub(r'[/\\]', '_', name.strip())  # '/' would nest the QSettings key
+        if name:
+            self.settings.setValue('layouts/' + name, self.editor_state if self.stack.currentWidget() is self.start else self.saveState())
+
+    def load_layout(self, name):
+        state = self.settings.value('layouts/' + name)
+        if state is not None:
+            self.show_start(False)
+            self.restoreState(state)
+
+    def delete_layout(self, name=None):
+        names = self.layout_names()
+        name = name or (self.ask('Delete Layout', 'Layout:', names) if names else None)
+        if name:
+            self.settings.remove('layouts/' + name)
+
+    def fill_layouts(self):
+        self.layouts_menu.clear()
+        self.layouts_menu.addAction(self.by_name['Save Layout As…'])
+        self.layouts_menu.addAction(self.by_name['Delete Layout…'])
+        names = self.layout_names()
+        if names:
+            self.layouts_menu.addSeparator()
+        for n in names:
+            self.layouts_menu.addAction(n, lambda n=n: self.load_layout(n))
 
     # ---- toolbars / start screen ----
     def build_toolbars(self):
@@ -106,6 +303,11 @@ class MainWindow(QMainWindow):
         main.addWidget(self.theme_combo)
         self.toolbars = [tools, main]
 
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if hasattr(self, 'toolbars'):  # labels only when they fit; below that the toolbar shows icons
+            self.toolbars[1].setToolButtonStyle(Qt.ToolButtonTextBesideIcon if self.width() >= 1500 else Qt.ToolButtonIconOnly)
+
     def show_start(self, on):
         if on == (self.stack.currentWidget() is self.start):
             return
@@ -119,7 +321,7 @@ class MainWindow(QMainWindow):
             self.start.logo.start()
         else:
             self.start.logo.stop()
-            self.stack.setCurrentWidget(self.canvas.scroll)
+            self.stack.setCurrentWidget(self.editor_page)
             if self.editor_state is not None:
                 self.restoreState(self.editor_state)
             self.canvas.setFocus()
@@ -130,16 +332,10 @@ class MainWindow(QMainWindow):
             self.show_start(False)
 
     def start_new(self, w, h):
-        return self.maybe_save() and self.reset_doc(w, h)
-
-    def reset_doc(self, w, h):
-        self.ed.set_document(Document(w, h))
-        self.path = None
-        self.update_title()
-        return True
+        return self.adopt(Document(w, h))
 
     def open_recent(self, path):
-        return self.maybe_save() and self.open_path(path)
+        return self.open_path(path)
 
     def float_in(self, w, h, cells, x, y, label):
         self.ed.float_cells(w, h, cells, x, y, label)
@@ -149,6 +345,7 @@ class MainWindow(QMainWindow):
     # ---- actions ----
     def act(self, text, slot, key=None, checkable=False, checked=False, glyph=None):
         a = QAction(text, self)
+        a.setObjectName(plain(text).replace('…', ''))
         if glyph:
             self.glyphs[a] = glyph
             a.setIcon(theme.glyph_icon(glyph))
@@ -207,7 +404,7 @@ class MainWindow(QMainWindow):
         layers = add(Qt.RightDockWidgetArea, 'Layers', 'layers', LayersPanel(ed))
         self.timeline = TimelinePanel(ed, self.canvas)
         add(Qt.BottomDockWidgetArea, 'Timeline', 'timeline', self.timeline)
-        hist = add(Qt.RightDockWidgetArea, 'History', 'history', QUndoView(ed.undo))
+        hist = add(Qt.RightDockWidgetArea, 'History', 'history', QUndoView(group=ed.undo_group))
         self.tabifyDockWidget(layers, hist)
         layers.raise_()
         self.add_particles_dock(layers)
@@ -240,8 +437,8 @@ class MainWindow(QMainWindow):
         self.undo_act = a('&Undo', lambda: (ed.flush(), ed.undo.undo()), QKeySequence.Undo, glyph='↶')
         self.redo_act = a('&Redo', lambda: (ed.flush(), ed.undo.redo()), 'Ctrl+Shift+Z', glyph='↷')
         self.redo_act.setShortcuts([QKeySequence('Ctrl+Shift+Z'), QKeySequence('Ctrl+Y')])
-        ed.undo.canUndoChanged.connect(self.undo_act.setEnabled)
-        ed.undo.canRedoChanged.connect(self.redo_act.setEnabled)
+        ed.undo_group.canUndoChanged.connect(self.undo_act.setEnabled)
+        ed.undo_group.canRedoChanged.connect(self.redo_act.setEnabled)
         self.undo_act.setEnabled(False)
         self.redo_act.setEnabled(False)
         m.addActions([self.undo_act, self.redo_act])
@@ -256,6 +453,10 @@ class MainWindow(QMainWindow):
         m.addAction(a('Flip &Horizontal', lambda: ed.flip(True), 'Ctrl+Shift+H'))
         m.addAction(a('Flip &Vertical', lambda: ed.flip(False), 'Ctrl+Shift+J'))
         m.addAction(a('&Fill Selection', ed.fill_selection, 'Ctrl+Shift+F'))
+        m.addSeparator()
+        m.addAction(a('&Command Palette…', self.palette, 'Ctrl+K'))
+        m.addAction(a('Pre&ferences…', self.preferences, QKeySequence.Preferences))
+        m.addAction(a('Keyboard Shortcuts &Editor…', self.edit_shortcuts))
         m.addSeparator()
         m.addAction(a('Symmetry &X', lambda v: self.set_sym('sym_x', v), 'Ctrl+Shift+X', True))
         m.addAction(a('Symmetry &Y', lambda v: self.set_sym('sym_y', v), 'Ctrl+Shift+Y', True))
@@ -282,6 +483,10 @@ class MainWindow(QMainWindow):
         for d in self.docks.values():
             pm.addAction(d.toggleViewAction())
         self.panels_menu = pm
+        self.layouts_menu = m.addMenu('&Workspace')
+        a('Save Layout As…', self.save_layout)
+        a('Delete Layout…', self.delete_layout)
+        self.layouts_menu.aboutToShow.connect(self.fill_layouts)
 
         m = mb.addMenu('&Canvas')
         m.addAction(a('&Resize…', self.resize_dialog, 'Ctrl+Alt+R'))
@@ -414,15 +619,10 @@ class MainWindow(QMainWindow):
         except (ValueError, OSError) as e:
             QMessageBox.warning(self, APP, f'Transcribe failed:\n{e}')
             return False
-        if not self.maybe_save():
-            return False
         g0 = frames[0][1]
         doc = Document(g0.w, g0.h)
         doc.frames = [Frame(d, [g]) for d, g in frames]
-        self.ed.set_document(doc)
-        self.path = None
-        self.update_title()
-        return True
+        return self.adopt(doc)
 
     def banner(self):
         dlg = BannerDialog(self, self.ed, self.last_dir())
@@ -459,8 +659,11 @@ class MainWindow(QMainWindow):
             f'frame {ed.frame + 1}/{len(ed.doc.frames)}  |  layer: {ed.doc.layers[ed.layer].name}  ')
 
     def update_title(self):
-        name = os.path.basename(self.path) if self.path else 'Untitled'
-        self.setWindowTitle(f'{name}{"" if self.ed.undo.isClean() else " *"} — {APP}')
+        def label(s):
+            return f'{os.path.basename(s.path) if s.path else "Untitled"}{"" if s.undo.isClean() else " *"}'
+        for i in range(self.tabs.count()):
+            self.tabs.setTabText(i, label(self.session_at(i)))
+        self.setWindowTitle(f'{label(self.ed.s)} — {APP}')
 
     # ---- theme / font ----
     def set_theme(self, name, save=True):
@@ -487,25 +690,22 @@ class MainWindow(QMainWindow):
 
     # ---- file handling ----
     def maybe_save(self):
-        """True if it is OK to discard the current document."""
+        """True if it is OK to close the current tab; its autosave goes away with it."""
         self.ed.flush()
-        if self.ed.undo.isClean():
-            return True
-        r = QMessageBox.question(self, APP, 'The document has unsaved changes. Save them?',
-                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
-        if r == QMessageBox.Save:
-            return self.save()
-        return r == QMessageBox.Discard
+        ok = self.ed.undo.isClean()
+        if not ok:
+            r = QMessageBox.question(self, APP, 'The document has unsaved changes. Save them?',
+                                     QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+            ok = self.save() if r == QMessageBox.Save else r == QMessageBox.Discard
+        if ok:
+            self.drop_autosave(self.ed.s.id)
+        return ok
 
     def new_doc(self):
-        if not self.maybe_save():
-            return False
-        dlg = SizeDialog(self, self.ed.doc.w, self.ed.doc.h)
-        return bool(dlg.exec()) and self.reset_doc(*dlg.values()[:2])
+        dlg = SizeDialog(self, self.pref('default_w'), self.pref('default_h'))
+        return bool(dlg.exec()) and self.adopt(Document(*dlg.values()[:2]))
 
     def open_dialog(self):
-        if not self.maybe_save():
-            return False
         path, _ = QFileDialog.getOpenFileName(self, 'Open', self.last_dir(), OPEN_FILTER)
         return bool(path) and self.open_path(path)
 
@@ -513,15 +713,17 @@ class MainWindow(QMainWindow):
         return self.settings.value('lastDir', os.path.expanduser('~'))
 
     def open_path(self, path):
+        for i in range(self.tabs.count()):  # already open: show that tab
+            if self.session_at(i).path == path:
+                self.tabs.setCurrentIndex(i)
+                return True
         try:
             doc = self.load_any(path)
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, APP, f'Could not open {os.path.basename(path)}:\n{e}')
             return False
-        self.ed.set_document(doc)
-        self.path = path if path.endswith('.astudio') else None
+        self.adopt(doc, path if path.endswith('.astudio') else None)
         self.add_recent(path)
-        self.update_title()
         return True
 
     @staticmethod
@@ -547,6 +749,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP, f'Could not save:\n{e}')
             return False
         self.ed.undo.setClean()
+        self.drop_autosave(self.ed.s.id)
         self.add_recent(self.path)
         self.statusBar().showMessage(f'Saved {self.path}', 3000)
         return True
@@ -581,9 +784,12 @@ class MainWindow(QMainWindow):
             self.recent_menu.addAction('(none)').setEnabled(False)
 
     def closeEvent(self, ev):
-        if not self.maybe_save():
-            ev.ignore()
-            return
+        for i in range(self.tabs.count()):
+            self.tabs.setCurrentIndex(i)
+            if not self.maybe_save():
+                ev.ignore()
+                return
+        self.autosave_timer.stop()
         self.timeline.timer.stop()
         self.start.logo.stop()
         self.settings.setValue('geometry', self.saveGeometry())
@@ -591,7 +797,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue('state', self.editor_state if self.stack.currentWidget() is self.start else self.saveState())
         if self in MainWindow.windows:
             MainWindow.windows.remove(self)
-        self.ed.undo.cleanChanged.disconnect(self.update_title)  # the stack may emit while being destroyed
+        self.ed.undo_group.cleanChanged.disconnect(self.update_title)  # the stack may emit while being destroyed
         ev.accept()
 
     # ---- edit helpers ----

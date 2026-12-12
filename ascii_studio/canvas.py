@@ -123,6 +123,7 @@ class CanvasWidget(QWidget):
         self.base_px = 16
         self.zoom = 1.0
         self.show_grid = False
+        self.grid_step = 1
         self.onion = False
         self.particle_cells = {}
         self.ink, self.paper = QColor('#d0d0d0'), QColor('#1b1d21')
@@ -197,9 +198,10 @@ class CanvasWidget(QWidget):
             self._dashed(p, *ed.selection, QColor('#ffffff'))
         if self.show_grid:
             p.setPen(QColor(128, 128, 128, 60))
-            for x in range(cols.start, cols.stop + 1):
+            n = self.grid_step
+            for x in range(cols.start - cols.start % n, cols.stop + 1, n):
                 p.drawLine(x * cw, rows.start * chh, x * cw, rows.stop * chh)
-            for y in range(rows.start, rows.stop + 1):
+            for y in range(rows.start - rows.start % n, rows.stop + 1, n):
                 p.drawLine(cols.start * cw, y * chh, cols.stop * cw, y * chh)
         axis = QPen(QColor(0, 200, 255, 150), 1, Qt.DashLine)
         p.setPen(axis)

@@ -1,5 +1,6 @@
 """Start screen: animated ASCII logo over a particle field, quick actions, recent files, theme picker."""
 import os
+import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QPainter
@@ -115,6 +116,11 @@ class StartScreen(QWidget):
         cards.setSpacing(16)
         lay.addLayout(cards)
 
+        self.recover, self.recover_lay = card('Recover')
+        self.recover_lay.setSpacing(6)
+        self.recover.hide()
+        cards.addWidget(self.recover, 1)
+
         create, cl = card('Create')
         for label, w, h in PRESETS[:1] + PRESETS[2:]:
             cl.addWidget(big_button(f'✚   New canvas  {label}', lambda w=w, h=h: win.from_start(win.start_new, w, h)))
@@ -157,5 +163,28 @@ class StartScreen(QWidget):
             self.recent.addItem(it)
         if not self.recent.count():
             it = QListWidgetItem('No recent files yet')
-            it.setFlags(Qt.NoItemFlags)
+            it.setFlags(Qt.ItemIsEnabled)  # a disabled item would be drawn in the dim disabled color
+            it.setForeground(QColor(theme.CURRENT['accent2']))
             self.recent.addItem(it)
+        self.refresh_recover()
+
+    def refresh_recover(self):
+        lay = self.recover_lay
+        while lay.count() > 1:  # keep the heading
+            w = lay.takeAt(1).widget()
+            if w:
+                w.deleteLater()
+        found = self.win.leftovers()
+        self.recover.setVisible(bool(found))
+        for sid, mtime in found[:5]:
+            row = QWidget()
+            h = QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.addWidget(QLabel('Autosave ' + time.strftime('%b %d %H:%M', time.localtime(mtime))), 1)
+            o, d = QPushButton('Open'), QPushButton('Delete')
+            o.clicked.connect(lambda _=False, sid=sid: self.win.from_start(self.win.recover, sid))
+            d.clicked.connect(lambda _=False, sid=sid: (self.win.drop_autosave(sid), self.refresh_recover()))
+            h.addWidget(o)
+            h.addWidget(d)
+            lay.addWidget(row)
+        lay.addStretch()

@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 _TMP = tempfile.mkdtemp(prefix='ascii-studio-test-')
@@ -46,7 +47,8 @@ class GuiSmoke(unittest.TestCase):
         self.c.setFocus()
 
     def tearDown(self):
-        self.ed.undo.setClean()
+        for s in self.ed.sessions.values():
+            s.undo.setClean()
         self.w.close()
         app.processEvents()
 
@@ -268,8 +270,8 @@ class GuiSmoke(unittest.TestCase):
             self.w.close()
             self.assertTrue(self.w.isVisible())             # cancel keeps the window and the data
             self.assertEqual(self.ch(1, 1), 'x')
-            answers.append(QMessageBox.Cancel)
-            self.w.new_doc()
+            with mock.patch('ascii_studio.window.SizeDialog.exec', return_value=0):
+                self.assertFalse(self.w.new_doc())
             self.assertEqual(self.ch(1, 1), 'x')
             d = tempfile.mkdtemp(dir=_TMP)
             for name, data in (('bad.astudio', b'garbage'), ('bad.ans', b'\x1b[5000Cx'), ('huge.txt', b'x' * 2000)):

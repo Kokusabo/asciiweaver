@@ -2,10 +2,11 @@
 import os
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+from PySide6.QtGui import QKeySequence
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFileDialog, QFontComboBox, QFormLayout, QGridLayout, QHBoxLayout, QHeaderView, QKeySequenceEdit, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import convert, draw
 from .canvas import GridView
@@ -157,6 +158,174 @@ class ShortcutsDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+
+def plain(text):
+    return text.replace('&', '')
+
+
+class CommandPalette(QDialog):
+    """Ctrl+K: type words, Enter runs the first match."""
+
+    def __init__(self, parent, actions):
+        super().__init__(parent)
+        self.setWindowTitle('Command Palette')
+        self.resize(520, 420)
+        self.chosen = None
+        self.actions = [a for a in actions if plain(a.text()).strip()]
+        lay = QVBoxLayout(self)
+        self.edit = QLineEdit()
+        self.edit.setPlaceholderText('Type a command…')
+        self.edit.textChanged.connect(self.filter)
+        self.edit.returnPressed.connect(self.run)
+        lay.addWidget(self.edit)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setRootIsDecorated(False)
+        self.tree.setColumnCount(2)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.itemActivated.connect(lambda it, _c: self.run(it))
+        self.tree.itemClicked.connect(lambda it, _c: self.run(it))
+        lay.addWidget(self.tree)
+        self.edit.setFocus()
+        self.filter('')
+
+    def filter(self, text):
+        words = text.lower().split()
+        self.tree.clear()
+        for a in self.actions:
+            name = plain(a.text())
+            if all(w in name.lower() for w in words):
+                it = QTreeWidgetItem([name, a.shortcut().toString(QKeySequence.NativeText)])
+                it.setData(0, Qt.UserRole, a)
+                it.setDisabled(not a.isEnabled())
+                self.tree.addTopLevelItem(it)
+        if self.tree.topLevelItemCount():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
+
+    def names(self):
+        return [self.tree.topLevelItem(i).text(0) for i in range(self.tree.topLevelItemCount())]
+
+    def run(self, item=None):
+        item = item or self.tree.currentItem()
+        if item and not item.isDisabled():
+            self.chosen = item.data(0, Qt.UserRole)
+            self.accept()
+
+    def keyPressEvent(self, ev):
+        if ev.key() in (Qt.Key_Up, Qt.Key_Down):
+            QApplication.sendEvent(self.tree, ev)
+        else:
+            super().keyPressEvent(ev)
+
+
+class PreferencesDialog(QDialog):
+    def __init__(self, parent, values):
+        super().__init__(parent)
+        self.setWindowTitle('Preferences')
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.w, self.h = QSpinBox(), QSpinBox()
+        for s, v in ((self.w, values['default_w']), (self.h, values['default_h'])):
+            s.setRange(1, 1000)
+            s.setValue(v)
+        size = QHBoxLayout()
+        size.addWidget(self.w)
+        size.addWidget(QLabel('×'))
+        size.addWidget(self.h)
+        form.addRow('Default canvas size', size)
+        self.font = QFontComboBox()
+        self.font.setFontFilters(QFontComboBox.MonospacedFonts)
+        self.font.setCurrentFont(values['font'])
+        form.addRow('Canvas font', self.font)
+        self.autosave = QSpinBox()
+        self.autosave.setRange(0, 120)
+        self.autosave.setSpecialValueText('Off')
+        self.autosave.setSuffix(' min')
+        self.autosave.setValue(values['autosave'])
+        form.addRow('Autosave every', self.autosave)
+        self.grid = QSpinBox()
+        self.grid.setRange(1, 50)
+        self.grid.setValue(values['grid'])
+        form.addRow('Grid spacing (cells)', self.grid)
+        self.show_start = QCheckBox('Show the start screen on launch')
+        self.show_start.setChecked(values['show_start'])
+        form.addRow(self.show_start)
+        lay.addLayout(form)
+        ok_cancel(self, lay)
+
+    def values(self):
+        return dict(default_w=self.w.value(), default_h=self.h.value(), font=self.font.currentFont().family(),
+                    autosave=self.autosave.value(), grid=self.grid.value(), show_start=self.show_start.isChecked())
+
+
+class ShortcutEditor(QDialog):
+    """Rebind every action. Conflicts are flagged and block OK."""
+
+    def __init__(self, parent, rows, defaults):
+        """rows: {name: [key strings]} current; defaults: {name: [key strings]}."""
+        super().__init__(parent)
+        self.setWindowTitle('Edit Shortcuts')
+        self.resize(520, 600)
+        self.defaults, self.names = defaults, sorted(rows)
+        lay = QVBoxLayout(self)
+        self.table = QTableWidget(len(self.names), 2)
+        self.table.setHorizontalHeaderLabels(['Action', 'Shortcut'])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.setColumnWidth(1, 190)
+        self.edits, self.orig = [], rows
+        for i, n in enumerate(self.names):
+            self.table.setItem(i, 0, QTableWidgetItem(n))
+            e = QKeySequenceEdit()
+            e.setMaximumSequenceLength(1)
+            e.setClearButtonEnabled(True)
+            e.setKeySequence(QKeySequence(rows[n][0] if rows[n] else ''))
+            e.keySequenceChanged.connect(self.check)
+            self.table.setCellWidget(i, 1, e)
+            self.edits.append(e)
+        lay.addWidget(self.table)
+        self.note = QLabel()
+        lay.addWidget(self.note)
+        row = QHBoxLayout()
+        reset = QPushButton('Reset to defaults')
+        reset.clicked.connect(self.reset)
+        row.addWidget(reset)
+        row.addStretch()
+        lay.addLayout(row)
+        self.bb = ok_cancel(self, lay)
+        self.check()
+
+    def reset(self):
+        for n, e in zip(self.names, self.edits):
+            d = self.defaults[n]
+            e.setKeySequence(QKeySequence(d[0] if d else ''))
+        self.orig = self.defaults
+
+    def current(self):
+        """{name: [keys]}; an untouched edit keeps the action's extra bindings (e.g. Redo's Ctrl+Y)."""
+        out = {}
+        for n, e in zip(self.names, self.edits):
+            k = e.keySequence().toString()
+            old = self.orig[n]
+            out[n] = old if old and k == old[0] else [k] if k else []
+        return out
+
+    def conflicts(self):
+        seen = {}
+        for n, keys in self.current().items():
+            for k in keys:
+                seen.setdefault(k, []).append(n)
+        return {k: ns for k, ns in seen.items() if len(ns) > 1}
+
+    def check(self, *_):
+        bad = self.conflicts()
+        flagged = {n for ns in bad.values() for n in ns}
+        for i, n in enumerate(self.names):
+            self.table.item(i, 0).setBackground(Qt.darkRed if n in flagged else Qt.transparent)
+        self.note.setText('Conflict: ' + '; '.join(f'{k} ({" / ".join(ns)})' for k, ns in bad.items()) if bad else '')
+        self.bb.button(QDialogButtonBox.Ok).setEnabled(not bad)
 
 
 class TranscribeDialog(QDialog):

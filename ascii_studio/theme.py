@@ -29,10 +29,10 @@ QToolButton:checked {{ background: {accent}; color: {base}; }}
 QPushButton {{ background: {mid}; border: 1px solid {mid}; border-radius: 6px; padding: 5px 12px; }}
 QPushButton:hover {{ border-color: {accent}; }}
 QPushButton:pressed {{ background: {accent}; color: {base}; }}
-QPushButton:disabled {{ color: {mid}; }}
-QLineEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{ background: {base}; border: 1px solid {mid};
+QPushButton:disabled {{ background: {base}; color: {mid}; }}
+QLineEdit, QPlainTextEdit {{ background: {base}; border: 1px solid {mid};
     border-radius: 5px; padding: 2px 4px; selection-background-color: {accent}; selection-color: {base}; }}
-QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {accent}; }}
+QLineEdit:focus, QPlainTextEdit:focus {{ border-color: {accent}; }}
 QListWidget, QTreeWidget, QTableWidget, QUndoView {{ background: {base}; border: 1px solid {mid}; border-radius: 6px; }}
 QListWidget::item:selected, QTreeWidget::item:selected {{ background: {accent}; color: {base}; }}
 QMenuBar {{ background: {window}; }}
@@ -65,8 +65,9 @@ def apply(name):
                       (QPalette.AlternateBase, 'window'), (QPalette.ToolTipBase, 'base'), (QPalette.ToolTipText, 'text'),
                       (QPalette.Text, 'text'), (QPalette.Button, 'mid'), (QPalette.ButtonText, 'text'),
                       (QPalette.Highlight, 'accent'), (QPalette.HighlightedText, 'base'), (QPalette.Link, 'accent'),
-                      (QPalette.Mid, 'mid'), (QPalette.Midlight, 'mid'), (QPalette.PlaceholderText, 'mid')):
+                      (QPalette.Mid, 'mid'), (QPalette.Midlight, 'mid')):
         p.setColor(role, c[key])
+    p.setColor(QPalette.PlaceholderText, QColor(*(round((a + b) / 2) for a, b in zip(c['text'].getRgb()[:3], c['base'].getRgb()[:3]))))
     for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
         p.setColor(QPalette.Disabled, role, c['mid'])
     app.setPalette(p)
