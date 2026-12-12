@@ -224,10 +224,11 @@ class Editor(QObject):
     def snapshot(self):
         d = self.doc
         return (d.w, d.h, [copy.copy(l) for l in d.layers], [(f.duration_ms, list(f.grids)) for f in d.frames],
-                [copy.copy(t) for t in d.tags], [dict(g) for g in d.guides])
+                [copy.copy(t) for t in d.tags], [dict(g) for g in d.guides], copy.deepcopy(d.rules))
 
     def _restore(self, s):
-        w, h, layers, frames, tags, guides = s
+        w, h, layers, frames, tags, guides, rules = s
+        self.doc.rules = copy.deepcopy(rules)
         self.doc.guides = [dict(g) for g in guides]
         self.doc.w, self.doc.h = w, h
         self.doc.layers = [copy.copy(l) for l in layers]

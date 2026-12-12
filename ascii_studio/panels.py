@@ -10,8 +10,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QColorDialog, QComb
                                QListWidgetItem, QMenu, QPushButton, QScrollArea, QSpinBox, QToolButton, QTreeWidget, QTreeWidgetItem,
                                QMessageBox, QVBoxLayout, QWidget)
 
-from . import animate, draw, palettes, particles, stamps
+from . import animate, draw, interact, palettes, particles, stamps
 from .canvas import GridView, qcolor, render_image
+from .dialogs import RuleDialog
 from .model import ANSI16, XTERM256, Grid, Tag
 
 
@@ -921,8 +922,8 @@ class NavigatorPanel(QWidget):
         self.setMinimumSize(160, 110)
         self.timer = QTimer(self, singleShot=True, interval=80)  # edits arrive in bursts
         self.timer.timeout.connect(self.refresh)
-        for sig in (ed.changed, ed.structureChanged):
-            sig.connect(self.timer.start)
+        ed.changed.connect(self.timer.start)
+        ed.structureChanged.connect(self.refresh)  # tab switches and new documents must not wait for the debounce
         for sig in (canvas.zoomChanged, canvas.viewChanged):
             sig.connect(lambda *_: self.update())
         self.refresh()
@@ -970,3 +971,57 @@ class NavigatorPanel(QWidget):
             self.scroll_to(ev.position())
 
     mouseMoveEvent = mousePressEvent
+
+
+class RulesPanel(QWidget):
+    """The document's When/Do rules. Every change goes through doc_op, so it is undoable."""
+
+    def __init__(self, ed):
+        super().__init__()
+        self.ed = ed
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _: self.edit())
+        lay.addWidget(self.list, 1)
+        lay.addWidget(row(button('Add', self.add), button('Edit', self.edit), button('Delete', self.delete),
+                          button('Up', lambda: self.move(-1)), button('Down', lambda: self.move(1))))
+        ed.structureChanged.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self):
+        i = self.list.currentRow()
+        self.list.clear()
+        for r in self.ed.doc.rules:
+            self.list.addItem(interact.describe(r))
+        self.list.setCurrentRow(min(i, self.list.count() - 1))
+
+    def ask(self, rule=None):
+        dlg = RuleDialog(self.window(), self.ed.doc, rule)
+        return dlg.rule() if dlg.exec() else None
+
+    def add(self):
+        if len(self.ed.doc.rules) >= interact.MAX_RULES:
+            self.ed.message.emit('Too many rules')
+            return
+        r = self.ask()
+        if r:
+            self.ed.doc_op('Add Rule', lambda d: d.rules.append(r))
+            self.list.setCurrentRow(self.list.count() - 1)
+
+    def edit(self):
+        i = self.list.currentRow()
+        r = self.ask(self.ed.doc.rules[i]) if i >= 0 else None
+        if r:
+            self.ed.doc_op('Edit Rule', lambda d: d.rules.__setitem__(i, r))
+
+    def delete(self):
+        i = self.list.currentRow()
+        if i >= 0:
+            self.ed.doc_op('Delete Rule', lambda d: d.rules.pop(i))
+
+    def move(self, dy):
+        i, j = self.list.currentRow(), self.list.currentRow() + dy
+        if 0 <= i < self.list.count() and 0 <= j < self.list.count():
+            self.ed.doc_op('Move Rule', lambda d: d.rules.insert(j, d.rules.pop(i)))
+            self.list.setCurrentRow(j)

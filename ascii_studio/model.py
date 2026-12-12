@@ -73,6 +73,7 @@ class Document:
         self.tags = []      # [Tag]
         self.guides = []    # [{'axis': 'h'|'v', 'pos': int}]
         self.emitters = []  # [particles.Emitter]
+        self.rules = []     # [{'trigger', 'target', 'action', 'params'}], see interact.py
         self.layers = [Layer('Background')]
         self.frames = [Frame(100, [Grid(w, h)])]
 

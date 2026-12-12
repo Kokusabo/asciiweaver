@@ -132,6 +132,7 @@ class StartScreen(QWidget):
         tl.addWidget(big_button('⇪   Open file…', lambda: win.from_start(win.open_dialog)))
         tl.addWidget(big_button('▤   Image / GIF → ASCII…', lambda: win.from_start(win.transcribe)))
         tl.addWidget(big_button('A   Banner text…', lambda: win.from_start(win.banner)))
+        tl.addWidget(big_button('◉   Interactive eye demo', lambda: win.from_start(win.open_template, 'eye-follows-cursor')))
         tl.addWidget(big_button('→   Continue to editor', lambda: win.show_start(False)))
         tl.addStretch()
         cards.addWidget(tr, 1)

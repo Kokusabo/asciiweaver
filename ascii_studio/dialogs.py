@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import animate, convert, draw, table
+from . import animate, convert, draw, interact, table
 from .canvas import GridView
 from .model import Grid, Tag
 
@@ -700,3 +700,85 @@ def row_of(*widgets):
     for x in widgets:
         lay.addWidget(x)
     return w
+
+
+class RuleDialog(QDialog):
+    """Pick a trigger, a layer and an action from lists; only the settings that apply are shown."""
+    RECT = ['x', 'y', 'w', 'h']
+    SHOWN = {'timer': ['ms'], 'hover': RECT, 'click': RECT, 'key': ['key'], 'look_at': ['radius', 'tag'],
+             'follow': ['lag'], 'play_tag': ['tag'], 'set_text': ['tx', 'ty', 'text'], 'goto_frame': ['frame']}
+    NEEDS_TARGET = {'look_at', 'follow', 'show_layer', 'hide_layer', 'toggle_layer', 'set_text'}
+    LABELS = {'ms': 'Every (ms)', 'x': 'Region X', 'y': 'Region Y', 'w': 'Region width', 'h': 'Region height', 'key': 'Key',
+              'radius': 'Max radius (cells)', 'tag': 'Frame tag', 'lag': 'Lag (0-1)', 'tx': 'Text X', 'ty': 'Text Y',
+              'text': 'Text', 'frame': 'Frame'}
+
+    def __init__(self, parent, doc, rule=None):
+        super().__init__(parent)
+        self.setWindowTitle('Edit Rule' if rule else 'Add Rule')
+        rule = rule or {'trigger': 'mouse_move', 'action': 'look_at', 'target': '', 'params': {}}
+        p = rule.get('params', {})
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        lay.addLayout(form)
+        self.trigger, self.action, self.target = QComboBox(), QComboBox(), QComboBox()
+        self.trigger.addItems(interact.TRIGGERS)
+        self.action.addItems(interact.ACTIONS)
+        names = [l.name for l in doc.layers]
+        self.target.addItems(names + ([rule['target']] if rule.get('target') and rule['target'] not in names else []))
+        self.trigger.setCurrentText(rule['trigger'])
+        self.action.setCurrentText(rule['action'])
+        self.target.setCurrentText(rule.get('target', ''))
+        self.w = {}
+        for k in ('ms', 'x', 'y', 'w', 'h', 'radius', 'tx', 'ty', 'frame'):
+            self.w[k] = sp = QSpinBox()
+            sp.setRange(*{'ms': (10, 600000), 'w': (1, 1000), 'h': (1, 1000), 'frame': (1, len(doc.frames))}.get(k, (0, 1000)))
+            sp.setValue({'ms': 1000, 'w': 4, 'h': 3, 'radius': 2}.get(k, 0) if k not in p else p[k] + (k == 'frame'))
+        self.w['lag'] = QDoubleSpinBox()
+        self.w['lag'].setRange(0, 1)
+        self.w['lag'].setSingleStep(0.05)
+        self.w['lag'].setValue(p.get('lag', 0.5))
+        self.w['key'] = QLineEdit(p.get('key', ''))
+        self.w['key'].setMaxLength(1)
+        self.w['text'] = QLineEdit(p.get('text', ''))
+        self.w['text'].setMaxLength(200)
+        self.w['tag'] = QComboBox()
+        self.w['tag'].addItems(['(none)'] + [t.name for t in doc.tags])
+        if p.get('tag') in [t.name for t in doc.tags]:
+            self.w['tag'].setCurrentText(p['tag'])
+        form.addRow('When', self.trigger)
+        form.addRow('Do', self.action)
+        self.target_row = (QLabel('Layer'), self.target)
+        form.addRow(*self.target_row)
+        self.rows = {}
+        for k, w in self.w.items():
+            lab = QLabel(self.LABELS[k])
+            form.addRow(lab, w)
+            self.rows[k] = (lab, w)
+        ok_cancel(self, lay)
+        self.trigger.currentTextChanged.connect(self.sync)
+        self.action.currentTextChanged.connect(self.sync)
+        self.sync()
+
+    def shown(self):
+        return self.SHOWN.get(self.trigger.currentText(), []) + self.SHOWN.get(self.action.currentText(), [])
+
+    def sync(self):
+        shown = self.shown()
+        for k, ws in self.rows.items():
+            for w in ws:
+                w.setVisible(k in shown)
+        for w in self.target_row:
+            w.setVisible(self.action.currentText() in self.NEEDS_TARGET)
+
+    def rule(self):
+        params = {}
+        for k in self.shown():
+            w = self.w[k]
+            v = w.currentText() if k == 'tag' else w.text() if k in ('key', 'text') else w.value()
+            if k == 'frame':
+                v -= 1
+            if v not in ('', '(none)'):
+                params[k] = v
+        a = self.action.currentText()
+        return {'trigger': self.trigger.currentText(), 'target': self.target.currentText() if a in self.NEEDS_TARGET else '',
+                'action': a, 'params': params}

@@ -1,4 +1,5 @@
 """Load/save and text-based import/export. No Qt. Every loader treats its input as untrusted."""
+import copy
 import gzip
 import html
 import dataclasses
@@ -9,7 +10,7 @@ import re
 import tempfile
 import zlib
 
-from . import animate
+from . import animate, interact
 from .model import EMPTY, ANSI16, XTERM256, Document, Frame, Grid, Layer, Tag, composite, nearest, rgb
 from .particles import Emitter
 
@@ -56,6 +57,7 @@ def doc_to_dict(doc):
         'tags': [dataclasses.asdict(t) for t in doc.tags],
         'guides': [dict(g) for g in doc.guides],
         'emitters': [dataclasses.asdict(e) for e in doc.emitters],
+        'rules': [copy.deepcopy(r) for r in doc.rules],
         'layers': [{'name': l.name, 'visible': l.visible, 'locked': l.locked} for l in doc.layers],
         'frames': [{'duration': f.duration_ms, 'grids': [_grid_to_dict(g) for g in f.grids]} for f in doc.frames],
     }
@@ -148,11 +150,29 @@ def _guide(d, doc):
     return g
 
 
+_PARAMS = {
+    'ms': _num(10, 600_000, True), 'x': _num(0, MAX_DIM, True), 'y': _num(0, MAX_DIM, True),
+    'tx': _num(0, MAX_DIM, True), 'ty': _num(0, MAX_DIM, True),
+    'w': _num(1, MAX_DIM, True), 'h': _num(1, MAX_DIM, True), 'key': _str(1, 1), 'radius': _num(0, MAX_DIM, True),
+    'lag': _num(0, 1), 'tag': _str(100), 'text': _str(200), 'frame': _num(0, MAX_FRAMES, True),
+}
+
+
+def _rule(d, doc):
+    _check(isinstance(d, dict) and {'trigger', 'action'} <= d.keys(), 'rule needs trigger and action')
+    target = d.get('target', '')
+    _check(isinstance(target, str) and len(target) <= 200, 'bad rule target')  # layer names may hold any text
+    params = _fields(_PARAMS, dict, 'rule params')(d.get('params', {}), doc)
+    return {'trigger': _enum(*interact.TRIGGERS)(d['trigger']), 'target': target,
+            'action': _enum(*interact.ACTIONS)(d['action']), 'params': params}
+
+
 # v2 top-level keys: validator(value, doc) -> value stored as doc.<key>. Extend this to add a key.
 _V2 = {
     'tags': _list(MAX_TAGS, 'tag', _tag),
     'guides': _list(MAX_GUIDES, 'guide', _guide),
     'emitters': _list(MAX_EMITTERS, 'emitter', _fields(_EMITTER, Emitter, 'emitter')),
+    'rules': _list(interact.MAX_RULES, 'rule', _rule),
 }
 
 

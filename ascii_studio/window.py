@@ -8,13 +8,13 @@ from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication,
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QFontDialog, QInputDialog, QLabel, QMainWindow, QMessageBox,
                                QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton, QUndoView, QVBoxLayout, QWidget)
 
-from . import draw, fileio, stamps, table, theme
+from . import draw, fileio, interact_export, stamps, table, theme
 from .canvas import DEFAULT_FONT, CanvasWidget, export_apng, export_gif, export_png, export_sheet, make_scroll, with_rulers
 from .dialogs import (BannerDialog, CommandPalette, PreferencesDialog, ReplaceDialog, ShortcutEditor, ShortcutsDialog, SizeDialog,
                       TableDialog, TextBoxDialog, TranscribeDialog, TweenDialog, plain)
 from .editor import Editor
 from .model import Document, Frame
-from .panels import CharsPanel, NavigatorPanel, ParticlesPanel, StampsPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
+from .panels import CharsPanel, NavigatorPanel, ParticlesPanel, RulesPanel, StampsPanel, ColorsPanel, LayersPanel, PreviewPanel, TimelinePanel, ToolOptionsPanel, dock
 from .start import StartScreen
 from .tools import TOOLS
 
@@ -80,6 +80,7 @@ class MainWindow(QMainWindow):
         ed.textBoxRequested.connect(self.text_box)
         ed.stateChanged.connect(self.update_status)
         ed.structureChanged.connect(self.update_status)
+        self.canvas.playChanged.connect(self.set_playing)
         self.canvas.hovered.connect(lambda x, y: self.pos_label.setText(f'{x},{y}'))
         self.canvas.zoomChanged.connect(lambda z: self.update_status())
         self.default_keys = {a.objectName(): [k.toString() for k in a.shortcuts()] for a in self.actions_}
@@ -417,6 +418,9 @@ class MainWindow(QMainWindow):
         st = add(Qt.RightDockWidgetArea, 'Stamps', 'stamps', self.stamps)
         self.tabifyDockWidget(layers, st)
         layers.raise_()
+        rl = add(Qt.RightDockWidgetArea, 'Rules', 'rules', RulesPanel(ed))
+        self.tabifyDockWidget(layers, rl)
+        layers.raise_()
         pv = add(Qt.RightDockWidgetArea, 'Preview', 'preview', PreviewPanel(ed))
         pv.setFloating(True)
         pv.hide()
@@ -541,6 +545,7 @@ class MainWindow(QMainWindow):
         m.addAction(a('&Next Frame', lambda: ed.set_frame(ed.frame + 1), '.'))
         m.addAction(a('&Play / Pause', self.timeline.toggle_play, 'P', glyph='▶'))
         m.addAction(a('&Tween…', self.tween))
+        m.addAction(a('&Interactive Play', self.toggle_interactive, 'F5', glyph='◉'))
         m.addAction(a('Pre&view Window', lambda: (self.docks['preview'].show(), self.docks['preview'].raise_())))
 
         self.transcribe_menu = m = mb.addMenu('&Transcribe')
@@ -575,6 +580,10 @@ class MainWindow(QMainWindow):
         m.addAction(a('HTML &Player…', lambda: self.export('player.html')))
         m.addAction(a('Terminal Pla&yer (.py)…', lambda: self.export('py')))
         m.addAction(a('&Frames as TXT…', lambda: self.export('frames')))
+        sub = m.addMenu('&Interactive')
+        sub.addAction(a('&HTML / JavaScript…', lambda: self.export('i.html')))
+        sub.addAction(a('&Python (curses)…', lambda: self.export('i.py')))
+        sub.addAction(a('&C# console…', lambda: self.export('i.cs')))
 
     def ask(self, title, label, items):
         item, ok = QInputDialog.getItem(self, title, label, items, 0, False)
@@ -622,9 +631,11 @@ class MainWindow(QMainWindow):
             if kind == 'frames':
                 path = QFileDialog.getExistingDirectory(self, 'Export Frames To', self.last_dir())
             else:
-                ext = {'player.html': 'html', 'apng': 'png', 'sheet': 'png'}.get(kind, kind)
-                path, _ = QFileDialog.getSaveFileName(self, 'Export', f'{base}.{"player." if kind == "player.html" else ""}{ext}',
-                                                      f'*.{ext}')
+                ext = {'player.html': 'html', 'apng': 'png', 'sheet': 'png', 'i.html': 'html', 'i.py': 'py',
+                       'i.cs': 'cs'}.get(kind, kind)
+                name = {'player.html': f'{base}.player.html', 'i.cs': os.path.join(os.path.dirname(base), 'Program.cs')}.get(
+                    kind, f'{base}.{ext}')
+                path, _ = QFileDialog.getSaveFileName(self, 'Export', name, f'*.{ext}')
             if not path:
                 return
         frame = ed.composite()
@@ -648,10 +659,13 @@ class MainWindow(QMainWindow):
                         'ans': lambda: fileio.export_ansi(frame, opt['mode']),
                         'html': lambda: fileio.export_html(frame, ink, paper),
                         'player.html': lambda: fileio.export_html_player(ed.doc, ink, paper, rng=rng),
-                        'py': lambda: fileio.export_player_py(ed.doc, opt['mode'], rng)}[kind]()
+                        'py': lambda: fileio.export_player_py(ed.doc, opt['mode'], rng),
+                        'i.html': lambda: interact_export.export_interactive_html(ed.doc, ink, paper),
+                        'i.py': lambda: interact_export.export_interactive_py(ed.doc),
+                        'i.cs': lambda: interact_export.export_interactive_cs(ed.doc)}[kind]()
                 with open(path, 'w', encoding='utf-8') as f:
                     f.write(text)
-                if kind == 'py':
+                if kind in ('py', 'i.py'):
                     os.chmod(path, 0o755)
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, APP, f'Export failed:\n{e}')
@@ -925,14 +939,35 @@ class MainWindow(QMainWindow):
     def new_from_template(self):
         names = sorted(n[:-8] for n in os.listdir(TEMPLATES) if n.endswith('.astudio'))
         name, ok = QInputDialog.getItem(self, 'New from Template', 'Template:', names, 0, False)
-        if not ok or name not in names:  # the name only ever picks a file we shipped
-            return
+        if ok:
+            self.open_template(name)
+
+    def open_template(self, name):
+        if name not in (n[:-8] for n in os.listdir(TEMPLATES)):  # the name only ever picks a file we shipped
+            return False
         try:
             doc = fileio.load_astudio(os.path.join(TEMPLATES, name + '.astudio'))
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, APP, f'Could not open template:\n{e}')
-            return
+            return False
         self.add_tab(self.ed.add_session(doc))
+        return True
+
+    def toggle_interactive(self):
+        if self.canvas.rt:
+            self.canvas.stop_play()
+        else:
+            self.canvas.start_play()
+
+    def set_playing(self, on):
+        """Interactive Play locks everything that could edit the document."""
+        if on:
+            self.locked = {a: a.isEnabled() for a in self.actions_ if a is not self.by_name['Interactive Play']}
+        for a, was in self.locked.items():
+            a.setEnabled(was and not on)
+        for w in (*(d.widget() for d in self.docks.values()), self.tabs):  # not the dock: a disabled title bar loses its text
+            w.setEnabled(not on)
+        self.statusBar().showMessage('Interactive Play: move, click and type. Esc stops.' if on else 'Stopped', 3000)
 
     def scale(self):
         pct, ok = QInputDialog.getInt(self, 'Scale Selection', 'Percent:', 200, 50, 400, 25)

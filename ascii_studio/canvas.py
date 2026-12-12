@@ -1,11 +1,11 @@
 """Grid rendering (shared by canvas, thumbnails, previews and PNG/GIF export) and the canvas widget."""
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QElapsedTimer, QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import QGridLayout, QScrollArea, QWidget
 
 from PIL import Image
 
-from . import animate, draw, theme
+from . import animate, draw, interact, theme
 from .model import Grid, composite, is_opaque
 
 # Quadrant bits: 1 upper-left, 2 upper-right, 4 lower-left, 8 lower-right.
@@ -114,6 +114,7 @@ class GridView(QWidget):
 class CanvasWidget(QWidget):
     hovered = Signal(int, int)
     zoomChanged = Signal(float)
+    playChanged = Signal(bool)
     viewChanged = Signal()  # scrolled, moved or resized: rulers and the navigator follow
 
     def __init__(self, editor, parent=None):
@@ -134,6 +135,9 @@ class CanvasWidget(QWidget):
         self.pan_from = None
         self.last_cell = None
         self.hover_cell = None
+        self.rt = self.rt_grid = None  # interact.Runtime and its latest grid while Interactive Play runs
+        self.rt_timer = QTimer(self, interval=33, timeout=self.rt_tick)
+        self.rt_clock = QElapsedTimer()
         self.guide_drag = None  # (guides without the dragged one, axis, pos) while a ruler drags a guide
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
@@ -194,6 +198,31 @@ class CanvasWidget(QWidget):
     def moveEvent(self, ev):
         self.viewChanged.emit()
 
+    # ---- interactive play ----
+    def start_play(self):
+        self.ed.flush()
+        self.rt = interact.Runtime(self.ed.doc)  # reads the document; never writes it
+        self.rt_grid = self.rt.grid()
+        self.rt_clock.start()
+        self.rt_timer.start()
+        self.setFocus()
+        self.playChanged.emit(True)
+        self.update()
+
+    def stop_play(self):
+        if self.rt:
+            self.rt = self.rt_grid = None
+            self.rt_timer.stop()
+            self.playChanged.emit(False)
+            self.update()
+
+    def rt_event(self, kind, **d):
+        self.rt_grid = self.rt.event(kind, **d)
+        self.update()
+
+    def rt_tick(self):
+        self.rt_event('tick', dt=min(self.rt_clock.restart(), 250))
+
     # ---- painting ----
     def paintEvent(self, ev):
         ed = self.ed
@@ -205,6 +234,9 @@ class CanvasWidget(QWidget):
         cols = range(max(0, r.left() // self.cw), min(doc.w, r.right() // self.cw + 1))
         rows = range(max(0, r.top() // self.chh), min(doc.h, r.bottom() // self.chh + 1))
         cw, chh = self.cw, self.chh
+        if self.rt:
+            paint_grid(p, self.rt_grid, cw, chh, self.ink, cols, rows)
+            return
         if self.onion and len(doc.frames) > 1:
             for fi, col in ((ed.frame - 1, QColor(255, 80, 80, 90)), (ed.frame + 1, QColor(80, 140, 255, 90))):
                 if 0 <= fi < len(doc.frames):
@@ -299,6 +331,9 @@ class CanvasWidget(QWidget):
 
     # ---- input ----
     def event(self, ev):
+        if self.rt and ev.type() == QEvent.ShortcutOverride:  # single-letter tool shortcuts must not eat key rules
+            ev.accept()
+            return True
         # While the text caret is live, typed letters must reach the tool, not the single-key shortcuts.
         if ev.type() == QEvent.ShortcutOverride and getattr(self.tool, 'caret', None) is not None:
             if ev.text() and ev.text().isprintable() and not ev.modifiers() & (Qt.ControlModifier | Qt.AltModifier) \
@@ -310,6 +345,11 @@ class CanvasWidget(QWidget):
 
     def mousePressEvent(self, ev):
         self.setFocus()
+        if self.rt:
+            if ev.button() == Qt.LeftButton:
+                x, y = self.cell_at(ev.position())
+                self.rt_event('click', x=x, y=y)
+            return
         if ev.button() == Qt.MiddleButton or (ev.button() == Qt.LeftButton and self.space):
             self.pan_from = ev.globalPosition().toPoint()
             return
@@ -328,6 +368,9 @@ class CanvasWidget(QWidget):
 
     def mouseMoveEvent(self, ev):
         x, y = self.cell_at(ev.position())
+        if self.rt:
+            self.rt_event('move', x=x, y=y)
+            return
         self.hover_cell = self.ed.hover = (x, y)
         self.hovered.emit(x, y)
         self.update()
@@ -367,6 +410,12 @@ class CanvasWidget(QWidget):
 
     def keyPressEvent(self, ev):
         ed = self.ed
+        if self.rt:
+            if ev.key() in (Qt.Key_Escape, Qt.Key_F5):
+                self.stop_play()
+            elif len(ev.text()) == 1 and ev.text().isprintable():
+                self.rt_event('key', ch=ev.text())
+            return
         if self.tool and self.tool.key_event(ev):
             self.update()
             return

@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import subprocess
 import random
 import shutil
 import sys
@@ -9,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from ascii_studio import animate, convert, draw, fileio, palettes, particles, stamps, table
+from ascii_studio import animate, convert, draw, fileio, interact, interact_export, palettes, particles, stamps, table
 from ascii_studio.model import EMPTY, Document, Frame, Grid, Layer, Tag, apply_diff, composite, diff, nearest, XTERM256
 
 
@@ -715,6 +717,258 @@ class TestB4Core(unittest.TestCase):
                 palettes.parse_gpl(bytes(b))
             except ValueError:
                 pass
+
+
+def rule(trigger, action, target='', **params):
+    return {'trigger': trigger, 'target': target, 'action': action, 'params': params}
+
+
+def mk(rules=(), names=('Back', 'Pupil'), frames=1, w=20, h=11):
+    d = Document(w, h)
+    d.layers = [Layer(n) for n in names]
+    d.frames = [Frame(100, [Grid(w, h) for _ in names]) for _ in range(frames)]
+    d.rules = list(rules)
+    return d
+
+
+def at(grid, x, y):
+    return grid.get(x, y)[0]
+
+
+class TestInteract(unittest.TestCase):
+    def pupil_doc(self, *rules):
+        d = mk(rules)
+        d.frames[0].grids[1].set(10, 5, ('@', 7, None))
+        return d
+
+    def test_look_at_offset_clamped(self):
+        rt = interact.Runtime(self.pupil_doc(rule('mouse_move', 'look_at', 'Pupil', radius=2)))
+        self.assertEqual(at(rt.grid(), 10, 5), '@')                  # untouched until the mouse moves
+        self.assertEqual(at(rt.event('move', x=20, y=5), 12, 5), '@')  # far right: clamped to radius 2
+        self.assertEqual(at(rt.event('move', x=11, y=5), 11, 5), '@')  # near: follows exactly
+        self.assertEqual(at(rt.event('move', x=10, y=0), 10, 3), '@')  # up
+        self.assertEqual(at(rt.event('move', x=30, y=15), 12, 6), '@')  # diagonal: 2 cells along the vector (1.8, 0.9), rounded
+        self.assertEqual(at(rt.event('move', x=-50, y=5), 8, 5), '@')
+
+    def test_look_at_tag_directions(self):
+        d = mk([rule('mouse_move', 'look_at', 'Pupil', radius=2, tag='look')], frames=9)
+        for k, f in enumerate(d.frames):
+            f.grids[1].set(10, 5, (str(k), None, None))
+        d.tags = [Tag('look', 0, 8)]
+        rt = interact.Runtime(d)
+        # center, then E SE S SW W NW N NE clockwise on screen
+        for (x, y), want in {(11, 5): '0', (20, 5): '1', (20, 15): '2', (10, 15): '3', (0, 15): '4', (0, 5): '5',
+                             (0, -5): '6', (10, -5): '7', (20, -5): '8'}.items():
+            self.assertEqual(at(rt.event('move', x=x, y=y), 10, 5), want, (x, y))
+        d.tags = [Tag('look', 0, 2)]  # fewer frames than directions: clamped, never out of range
+        self.assertEqual(at(interact.Runtime(d).event('move', x=0, y=5), 10, 5), '2')
+
+    def test_follow_lag(self):
+        def x_after(lag, moves):
+            rt = interact.Runtime(self.pupil_doc(rule('mouse_move', 'follow', 'Pupil', lag=lag)))
+            for _ in range(moves):
+                g = rt.event('move', x=18, y=5)
+            return next(x for x in range(20) if at(g, x, 5) == '@')
+        self.assertEqual(x_after(0, 1), 18)    # no lag: lands on the cursor
+        self.assertEqual(x_after(0.5, 1), 14)
+        self.assertEqual(x_after(0.5, 2), 16)  # eases in: offset 4, then 6
+        self.assertEqual(x_after(1, 3), 10)    # full lag: never moves
+
+    def test_hover_click_hit_tests(self):
+        d = mk([rule('hover', 'toggle_layer', 'Back', x=2, y=2, w=3, h=3), rule('click', 'toggle_layer', 'Pupil', x=10, y=0, w=2, h=2)])
+        rt = interact.Runtime(d)
+        on = lambda: tuple(rt.vis)
+        rt.event('move', x=1, y=2)
+        rt.event('move', x=5, y=2)                      # x+w is exclusive
+        self.assertEqual(on(), (True, True))
+        rt.event('move', x=4, y=4)
+        self.assertEqual(on(), (False, True))           # entered: fires once
+        rt.event('move', x=3, y=3)
+        self.assertEqual(on(), (False, True))           # moving inside does not re-fire
+        rt.event('move', x=0, y=0)
+        rt.event('move', x=2, y=2)
+        self.assertEqual(on(), (True, True))            # leave and enter fires again
+        rt.event('click', x=9, y=0)
+        rt.event('click', x=10, y=2)
+        self.assertEqual(on(), (True, True))
+        rt.event('click', x=11, y=1)
+        self.assertEqual(on(), (True, False))
+
+    def test_layers_text_key_start(self):
+        d = mk([rule('start', 'hide_layer', 'Back'), rule('key', 'show_layer', 'Back', key='s'), rule('key', 'toggle_layer', 'Pupil', key='t'),
+                rule('key', 'set_text', 'Back', key='w', tx=1, ty=2, text='hi'), rule('key', 'set_text', 'Back', key='v', tx=1, ty=2, text='yo!'),
+                rule('key', 'set_text', 'Back', key='e', tx=19, ty=10, text='abc'), rule('key', 'show_layer', 'Nope', key='n')])
+        d.frames[0].grids[0].set(0, 0, ('B', None, None))
+        d.frames[0].grids[1].set(1, 0, ('P', None, None))
+        rt = interact.Runtime(d)
+        row = lambda g: g.rows()[0].rstrip()
+        self.assertEqual(row(rt.grid()), ' P')                    # start hid Back
+        self.assertEqual(row(rt.event('key', ch='s')), 'BP')
+        self.assertEqual(row(rt.event('key', ch='t')), 'B')
+        self.assertEqual(row(rt.event('key', ch='t')), 'BP')
+        g = rt.event('key', ch='w')
+        self.assertEqual((at(g, 1, 2), at(g, 2, 2)), ('h', 'i'))
+        g = rt.event('key', ch='v')                                # same position replaces, never piles up
+        self.assertEqual((at(g, 1, 2), at(g, 2, 2), at(g, 3, 2)), ('y', 'o', '!'))
+        self.assertEqual(at(rt.event('key', ch='e'), 19, 10), 'a')   # clipped at the edge
+        rt.event('key', ch='n')                                    # unknown layer: ignored
+        rt.event('key', ch='z')
+
+    def test_timer_and_tags_and_goto(self):
+        d = mk([rule('timer', 'toggle_layer', 'Back', ms=100), rule('key', 'play_tag', key='p', tag='w'),
+                rule('key', 'play_tag', key='q', tag='pp'), rule('key', 'goto_frame', key='g', frame=3)], frames=4)
+        d.tags = [Tag('w', 1, 2), Tag('pp', 0, 2, 'pingpong')]
+        rt = interact.Runtime(d)
+        rt.event('tick', dt=60)
+        self.assertTrue(rt.vis[0])
+        rt.event('tick', dt=60)
+        self.assertFalse(rt.vis[0])                              # 120 ms >= 100
+        rt.event('tick', dt=80)
+        self.assertTrue(rt.vis[0])                               # the 20 ms remainder counts: 100 again
+        rt.event('key', ch='p')
+        self.assertEqual(rt.f, 1)
+        rt.event('tick', dt=100)
+        self.assertEqual(rt.f, 2)
+        rt.event('tick', dt=100)
+        self.assertEqual(rt.f, 1)                                # loops
+        rt.event('key', ch='q')
+        seen = []
+        for _ in range(5):
+            rt.event('tick', dt=100)
+            seen.append(rt.f)
+        self.assertEqual(seen, [1, 2, 1, 0, 1])                  # 0 1 2 1 0 1: ping-pong without repeating the ends
+        rt.event('key', ch='g')
+        self.assertEqual((rt.f, rt.play), (3, None))
+
+    def test_pure_and_deterministic(self):
+        d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
+        before = [[list(g.cells) for g in f.grids] for f in d.frames], [l.visible for l in d.layers], list(d.rules)
+        outs = []
+        for _ in range(2):
+            rt = interact.Runtime(d)
+            outs.append([rt.event('move', x=x, y=y).cells for x, y in ((0, 0), (39, 5), (5, 10))])
+        self.assertEqual(outs[0], outs[1])
+        self.assertNotEqual(outs[0][0], outs[0][1])
+        self.assertEqual(before, ([[list(g.cells) for g in f.grids] for f in d.frames], [l.visible for l in d.layers], list(d.rules)))
+
+    def test_eye_template_pupil_moves(self):
+        d = fileio.load_astudio(os.path.join(os.path.dirname(__file__), '..', 'ascii_studio', 'templates', 'eye-follows-cursor.astudio'))
+        rt = interact.Runtime(d)
+        pos = lambda g: next(i % g.w for i, c in enumerate(g.cells) if c[0] == '@')
+        self.assertEqual(pos(rt.event('move', x=0, y=5)) + 2, pos(rt.event('move', x=39, y=5)) - 2)
+        self.assertEqual([l.name for l in d.layers], ['Hint', 'Eye', 'Pupil'])
+
+    def test_rules_in_format_v2(self):
+        d = self.pupil_doc(rule('hover', 'look_at', 'Pupil', x=1, y=2, w=3, h=4, radius=2),
+                           rule('key', 'set_text', 'Back', key='k', tx=1, ty=1, text='a "b" \\'))
+        e = fileio.doc_from_dict(json.loads(json.dumps(fileio.doc_to_dict(d))))
+        self.assertEqual(e.rules, d.rules)
+        v1 = fileio.doc_to_dict(d)
+        v1['version'] = 1
+        self.assertEqual(fileio.doc_from_dict(v1).rules, [])      # v1 files never carry rules
+        good = fileio.doc_to_dict(self.pupil_doc())
+        bad = [{'trigger': 'x', 'action': 'look_at'}, {'trigger': 'key', 'action': 'nope'}, {'trigger': 'key'}, 'str', 5,
+               rule('timer', 'play_tag', ms=5), rule('timer', 'play_tag', ms=True), rule('key', 'toggle_layer', key='ab'),
+               rule('click', 'toggle_layer', x=-1), rule('click', 'toggle_layer', w=0), rule('hover', 'follow', lag=2),
+               rule('key', 'set_text', text='a\nb'), rule('key', 'set_text', text='x' * 201), rule('start', 'hide_layer', 'x' * 201),
+               {'trigger': 'start', 'action': 'hide_layer', 'params': []}, {'trigger': 'start', 'action': 'hide_layer', 'target': 5}]
+        for b in bad:
+            good['rules'] = [b]
+            with self.assertRaises(ValueError, msg=str(b)):
+                fileio.doc_from_dict(good)
+        good['rules'] = [rule('start', 'hide_layer', 'x')] * 201
+        with self.assertRaises(ValueError):
+            fileio.doc_from_dict(good)
+        good['rules'] = [rule('start', 'hide_layer', 'x')] * 200
+        self.assertEqual(len(fileio.doc_from_dict(good).rules), 200)
+        good['rules'] = 'nope'
+        with self.assertRaises(ValueError):
+            fileio.doc_from_dict(good)
+
+    # ---- exports ----
+    def nasty_doc(self):
+        evil = '"""\'\'\'</script><!--\\ "\n  {0} @@DATA@@ \\u0022 \U0001F600'
+        d = mk([rule('key', 'set_text', evil, key='"', tx=1, ty=1, text=evil), rule('mouse_move', 'look_at', evil, radius=2)], names=(evil, 'Pupil'))
+        d.frames[0].grids[0].set(3, 3, ('"', 5, 6))
+        d.frames[0].grids[1].set(4, 4, ('\\', None, None))
+        d.title = evil
+        return d, evil
+
+    def test_exports_cannot_break_out(self):
+        d, evil = self.nasty_doc()
+        py = interact_export.export_interactive_py(d)
+        ns = {'__name__': 'x'}
+        exec(compile(py, 'e.py', 'exec'), ns)
+        self.assertEqual(ns['D']['layers'][0]['name'], evil)
+        self.assertEqual(ns['D']['rules'][0]['params']['text'], evil)
+        self.assertNotIn('emitters', ns['D'])
+        html = interact_export.export_interactive_html(d)
+        self.assertEqual(html.count('</script>'), 2)             # the JSON block and the runtime, nothing from the data
+        self.assertEqual(html.count('<!--'), 0)
+        blob = re.search(r'<script type="application/json" id="d">(.*?)</script>', html, re.S).group(1)
+        self.assertEqual(json.loads(blob)['layers'][0]['name'], evil)
+        cs = interact_export.export_interactive_cs(d)
+        lit = re.search(r'JsonNode\.Parse\("(.*)"\)!;\n', cs).group(1)
+        self.assertNotIn('\n', lit)
+        self.assertEqual(re.findall(r'(?<!\\)"', lit), [])       # every quote inside the literal is escaped
+        self.assertEqual(json.loads(re.sub(r'\\(.)', r'\1', lit))['layers'][0]['name'], evil)
+        self.assertIn('arrow keys', cs[:400])
+
+    def demo_doc(self):
+        d = mk([rule('mouse_move', 'look_at', 'Pupil', radius=2), rule('mouse_move', 'follow', 'Back', lag=0.25),
+                rule('hover', 'toggle_layer', 'Back', x=2, y=2, w=3, h=3), rule('click', 'set_text', 'Back', x=0, y=0, w=20, h=11, tx=2, ty=2, text='hi'),
+                rule('key', 'play_tag', key='p', tag='pp'), rule('timer', 'toggle_layer', 'Pupil', ms=250),
+                rule('start', 'show_layer', 'Back'), rule('key', 'goto_frame', key='g', frame=1)], frames=4)
+        d.tags = [Tag('pp', 0, 3, 'pingpong')]
+        for i, f in enumerate(d.frames):
+            f.grids[0].set(5, 5, (str(i), 0x112233, None if i % 2 else 0x445566))
+            f.grids[1].set(9, 5, ('@', 0xff0000, None))
+            f.duration_ms = 70 + i * 10
+        return d
+
+    EVENTS = [('move', {'x': 12, 'y': 1}), ('move', {'x': 3, 'y': 3}), ('tick', {'dt': 100}), ('click', {'x': 3, 'y': 3}),
+              ('tick', {'dt': 200}), ('key', {'ch': 'p'}), ('tick', {'dt': 90}), ('tick', {'dt': 250}), ('move', {'x': -4, 'y': 30}),
+              ('tick', {'dt': 500}), ('key', {'ch': 'g'}), ('move', {'x': 7, 'y': 9}), ('tick', {'dt': 33})]
+
+    @staticmethod
+    def norm(cells):
+        return [[c[0], c[1] if c[0] != ' ' else None, c[2]] for c in cells]  # fg of a blank cell is invisible
+
+    def test_python_export_matches_runtime(self):
+        d = self.demo_doc()
+        ns = {'__name__': 'x'}
+        exec(compile(interact_export.export_interactive_py(d), 'e.py', 'exec'), ns)
+        a, b = interact.Runtime(d), ns['Runtime'](ns['D'])
+        for kind, kw in self.EVENTS:
+            want = self.norm(a.event(kind, **kw).cells)
+            b.event(kind, **kw)
+            self.assertEqual(self.norm(b.cells()), want, (kind, kw))
+
+    def test_html_export_matches_runtime(self):
+        import shutil
+        if not shutil.which('node'):
+            self.skipTest('node not installed')
+        d = self.demo_doc()
+        html = interact_export.export_interactive_html(d)
+        js = re.search(r'<script>(.*)</script>', html, re.S).group(1)
+        blob = re.search(r'id="d">(.*?)</script>', html, re.S).group(1)
+        runner = ("const fs=require('fs');const [code,blob,evs]=process.argv.slice(2).map(f=>fs.readFileSync(f,'utf8'));const M={};"
+                  "new Function('document','module',code)({getElementById:i=>i==='d'?{textContent:blob}:null,addEventListener(){}},M);"
+                  "const out=[];for(const [k,d] of JSON.parse(evs)){M.exports.ev(k,d);out.push(M.exports.cells());}console.log(JSON.stringify(out))")
+        tmp = tempfile.mkdtemp()
+        try:
+            paths = []
+            for name, text in (('run.js', runner), ('code.js', js), ('blob.json', blob), ('ev.json', json.dumps(self.EVENTS))):
+                paths.append(os.path.join(tmp, name))
+                with open(paths[-1], 'w') as f:
+                    f.write(text)
+            out = json.loads(subprocess.run(['node', paths[0], paths[1], paths[2], paths[3]], capture_output=True, text=True,
+                                            check=True, timeout=60).stdout)
+        finally:
+            shutil.rmtree(tmp)
+        a = interact.Runtime(d)
+        for (kind, kw), got in zip(self.EVENTS, out):
+            self.assertEqual(self.norm(got), self.norm(a.event(kind, **kw).cells), (kind, kw))
 
 
 if __name__ == '__main__':

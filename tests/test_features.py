@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QApplication, QFontDialog, QInputDialog, QPushButt
 
 app = QApplication.instance() or QApplication([])
 
-from ascii_studio import convert, draw, fileio, palettes, panels, particles, theme, window
+from ascii_studio import convert, draw, fileio, interact, palettes, panels, particles, theme, window
 from ascii_studio.canvas import GridView
 from ascii_studio.dialogs import BannerDialog, TranscribeDialog
 from ascii_studio.model import EMPTY, Document, Grid, Tag, composite
@@ -1451,7 +1451,7 @@ class TestB4(Base):
         warn.assert_called_once()
 
     def test_templates(self):
-        names = ['banner-frame', 'flowchart', 'readme-header', 'ui-mockup']
+        names = ['banner-frame', 'eye-follows-cursor', 'flowchart', 'readme-header', 'ui-mockup']
         n0 = self.w.tabs.count()
         for i, name in enumerate(names):
             with mock.patch.object(window.QInputDialog, 'getItem', return_value=(name, True)):
@@ -1461,7 +1461,7 @@ class TestB4(Base):
             self.assertTrue(any(c[0] != ' ' for c in self.ed.grid().cells), name)
         with mock.patch.object(window.QInputDialog, 'getItem', return_value=('../../etc/passwd', True)):
             self.w.by_name['New from Template…'].trigger()
-        self.assertEqual(self.w.tabs.count(), n0 + 4)
+        self.assertEqual(self.w.tabs.count(), n0 + len(names))
         for n in names:
             fileio.load_astudio(os.path.join(window.TEMPLATES, n + '.astudio'))
 
@@ -1542,6 +1542,141 @@ class TestB4(Base):
             self.w.by_name['Replace Color…'].trigger()
         self.assertEqual(seen, [('#ff0000', '#0000ff')])
         self.assertEqual((self.ed.grid().get(1, 1)[1], self.ed.grid().get(2, 1)[1]), (0x0000ff, 0x00ff00))
+
+
+class TestB5(Base):
+    RULE = {'trigger': 'mouse_move', 'target': 'Background', 'action': 'look_at', 'params': {'radius': 2}}
+
+    def panel(self):
+        return self.w.docks['rules'].widget()
+
+    def edit_with(self, method, rule=None):
+        with mock.patch.object(panels.RuleDialog, 'exec', lambda s: 1), \
+                mock.patch.object(panels.RuleDialog, 'rule', lambda s: rule):
+            getattr(self.panel(), method)()
+
+    def test_rule_dialog_values(self):
+        from ascii_studio.dialogs import RuleDialog
+        d = RuleDialog(self.w, self.ed.doc)
+        d.trigger.setCurrentText('hover')
+        d.action.setCurrentText('set_text')
+        d.w['x'].setValue(3)
+        d.w['text'].setText('hi')
+        d.w['tx'].setValue(2)
+        r = d.rule()
+        self.assertEqual(r, {'trigger': 'hover', 'target': 'Background', 'action': 'set_text',
+                             'params': {'x': 3, 'y': 0, 'w': 4, 'h': 3, 'tx': 2, 'ty': 0, 'text': 'hi'}})
+        self.assertFalse(d.rows['text'][1].isHidden())
+        d.action.setCurrentText('goto_frame')
+        self.assertTrue(d.rows['text'][1].isHidden())
+        self.assertEqual(d.rule()['target'], '')                      # goto_frame has no layer
+        d.w['frame'].setValue(1)
+        self.assertEqual(d.rule()['params']['frame'], 0)              # shown 1-based, stored 0-based
+        fileio.doc_from_dict(dict(fileio.doc_to_dict(self.ed.doc), rules=[r]))  # what the form makes always loads
+
+    def test_rules_panel_ops_undo(self):
+        ed, doc = self.ed, self.ed.doc
+        self.assertEqual(self.panel().list.count(), 0)
+        self.edit_with('add', dict(self.RULE))
+        self.edit_with('add', {'trigger': 'key', 'target': 'Background', 'action': 'toggle_layer', 'params': {'key': 'x'}})
+        self.assertEqual(self.panel().list.count(), 2)
+        self.assertEqual(self.panel().list.item(0).text(), 'When the mouse moves → look at Background')
+        self.assertEqual(self.panel().list.item(1).text(), 'When key "x" → toggle layer Background')
+        self.panel().list.setCurrentRow(1)
+        self.panel().move(-1)
+        self.assertEqual([r['trigger'] for r in doc.rules], ['key', 'mouse_move'])
+        self.panel().list.setCurrentRow(0)
+        self.edit_with('edit', dict(self.RULE, params={'radius': 5}))
+        self.assertEqual(doc.rules[0]['params'], {'radius': 5})
+        self.panel().delete()
+        self.assertEqual(len(doc.rules), 1)
+        for _ in range(5):
+            ed.undo.undo()
+        self.assertEqual((doc.rules, self.panel().list.count()), ([], 0))
+        ed.undo.redo()
+        self.assertEqual(len(doc.rules), 1)
+        ed.undo.redo()
+        ed.undo.redo()
+        self.assertEqual([r['trigger'] for r in doc.rules], ['key', 'mouse_move'])
+        self.edit_with('add', None)                                   # cancelled dialog changes nothing
+        self.assertEqual(len(doc.rules), 2)
+        d = self.w.ed.doc
+        p = os.path.join(tmp(), 'r.astudio')
+        fileio.save_astudio(d, p)
+        self.assertEqual(fileio.load_astudio(p).rules, d.rules)
+
+    def move(self, cx, cy):
+        QTest.mouseMove(self.c, QPoint(int((cx + .5) * self.c.cw), int((cy + .5) * self.c.chh)))
+        QTest.qWait(5)
+
+    def test_interactive_play(self):
+        self.w.open_template('eye-follows-cursor')
+        ed, c, w = self.ed, self.c, self.w
+        doc, undo = ed.doc, ed.undo
+        before = [[list(g.cells) for g in f.grids] for f in doc.frames]
+        enabled = {a: a.isEnabled() for a in w.actions_}
+        w.by_name['Interactive Play'].trigger()
+        self.assertIsNotNone(c.rt)
+        self.assertFalse(w.docks['layers'].widget().isEnabled())
+        self.assertFalse(w.tabs.isEnabled())
+        self.assertFalse(w.by_name['Save'].isEnabled())
+        xs = []
+        for cx in (0, 39):
+            self.move(cx, 5)
+            xs.append(next(i % doc.w for i, ch in enumerate(c.rt_grid.cells) if ch[0] == '@'))
+        self.assertEqual(xs[1] - xs[0], 4)                           # radius 2 on each side of the rest position
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(5, 5))   # click rule toggles the hint layer
+        self.assertFalse(c.rt.vis[0])
+        QTest.keyClick(c, Qt.Key_P)                                   # tool shortcut must not fire during play
+        self.assertEqual(w.tools['pencil'].name, ed.tool.name)
+        QTest.mouseClick(c, Qt.LeftButton, Qt.NoModifier, QPoint(80, 80))
+        self.assertFalse(undo.canUndo())
+        self.assertEqual(before, [[list(g.cells) for g in f.grids] for f in doc.frames])
+        self.assertTrue(doc.layers[0].visible)
+        QTest.keyClick(c, Qt.Key_Escape)
+        self.assertIsNone(c.rt)
+        self.assertFalse(c.rt_timer.isActive())
+        self.assertTrue(w.docks['layers'].widget().isEnabled())
+        self.assertEqual({a: a.isEnabled() for a in w.actions_}, enabled)
+        w.by_name['Interactive Play'].trigger()                       # the same action toggles it off again
+        w.by_name['Interactive Play'].trigger()
+        self.assertIsNone(c.rt)
+        self.assertTrue(undo.isClean() or not undo.canUndo())
+
+    def test_interactive_exports(self):
+        self.w.open_template('eye-follows-cursor')
+        d = tmp()
+        out = {k: self.w.export(k, os.path.join(d, n)) for k, n in (('i.html', 'e.html'), ('i.py', 'e.py'), ('i.cs', 'Program.cs'))}
+        self.assertTrue(all(out.values()))
+        with open(out['i.py']) as f:
+            compile(f.read(), 'e.py', 'exec')
+        self.assertTrue(os.access(out['i.py'], os.X_OK))
+        with open(out['i.html']) as f:
+            self.assertIn('look_at', f.read())
+        with open(out['i.cs']) as f:
+            self.assertIn('JsonNode.Parse', f.read())
+        with mock.patch.object(window.QFileDialog, 'getSaveFileName', return_value=('', '')):
+            self.assertIsNone(self.w.export('i.py'))                  # cancelled
+
+    def test_template_and_start_card(self):
+        n = self.w.tabs.count()
+        self.w.show_start(True)
+        btn = next(b for b in self.w.start.findChildren(QPushButton) if 'Interactive eye demo' in b.text())
+        btn.click()
+        self.assertEqual(self.w.tabs.count(), n + 1)
+        self.assertEqual(len(self.ed.doc.rules), 2)
+        self.assertEqual(self.w.stack.currentIndex(), 1)              # left the start screen
+        self.assertEqual(self.panel().list.count(), 2)
+
+    def test_navigator_follows_tabs(self):
+        nav = self.w.docks['navigator'].widget()
+        self.w.open_template('eye-follows-cursor')
+        colors = lambda: len({nav.img.pixel(x, y) for x in range(0, nav.img.width(), 2) for y in range(0, nav.img.height(), 2)})
+        self.assertGreater(colors(), 1)                               # no waiting: it must not lag behind the switch
+        self.w.tabs.setCurrentIndex(0)
+        self.assertEqual(colors(), 1)
+        self.w.tabs.setCurrentIndex(1)
+        self.assertGreater(colors(), 1)
 
 
 if __name__ == '__main__':
