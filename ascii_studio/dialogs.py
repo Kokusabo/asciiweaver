@@ -814,7 +814,7 @@ def row_of(*widgets):
 
 
 class RuleDialog(QDialog):
-    """Pick a trigger, a layer and an action from lists; only the settings that apply are shown."""
+    """Pick a trigger, an action and a target. Only the settings that apply are shown; coordinates can be dragged on the canvas."""
     RECT = ['x', 'y', 'w', 'h']
     SHOWN = {'timer': ['ms'], 'hover': RECT, 'click': RECT, 'key': ['key'], 'look_at': ['radius', 'tag'],
              'follow': ['lag'], 'play_tag': ['tag'], 'set_text': ['tx', 'ty', 'text'], 'goto_frame': ['frame']}
@@ -822,22 +822,39 @@ class RuleDialog(QDialog):
     LABELS = {'ms': 'Every (ms)', 'x': 'Region X', 'y': 'Region Y', 'w': 'Region width', 'h': 'Region height', 'key': 'Key',
               'radius': 'Max radius (cells)', 'tag': 'Frame tag', 'lag': 'Lag (0-1)', 'tx': 'Text X', 'ty': 'Text Y',
               'text': 'Text', 'frame': 'Frame'}
+    TRIGGER_NAMES = {'start': '▶  Play starts', 'timer': '⏱  Every few seconds', 'mouse_move': '↗  Mouse moves',
+                     'hover': '◎  Mouse enters an area', 'click': '⊹  You click an area', 'key': '⌨  You press a key'}
+    ACTION_NAMES = {'look_at': '◉  Look at the cursor', 'follow': '➤  Follow the cursor', 'play_tag': '▶  Play a frame tag',
+                    'show_layer': '☀  Show a layer', 'hide_layer': '☾  Hide a layer', 'toggle_layer': '⇄  Toggle a layer',
+                    'set_text': 'T  Show some text', 'goto_frame': '⏭  Jump to a frame'}
+    PICK = {'x': RECT, 'y': RECT, 'w': RECT, 'h': RECT, 'tx': ['tx', 'ty'], 'ty': ['tx', 'ty']}
 
-    def __init__(self, parent, doc, rule=None):
+    def __init__(self, parent, doc, rule=None, sel=None):
         super().__init__(parent)
+        self.canvas = getattr(parent, 'canvas', None)
         self.setWindowTitle('Edit Rule' if rule else 'Add Rule')
+        self.setMinimumSize(640, 520)
+        f = self.font()
+        f.setPointSize(f.pointSize() + 2)
+        self.setFont(f)
         rule = rule or {'trigger': 'mouse_move', 'action': 'look_at', 'target': '', 'params': {}}
-        p = rule.get('params', {})
+        p = dict(zip(self.RECT, sel)) if sel else {}  # the selection pre-fills the region
+        p.update(rule.get('params', {}))
         lay = QVBoxLayout(self)
-        form = QFormLayout()
-        lay.addLayout(form)
+        self.preview = QLabel()
+        pf = self.preview.font()
+        pf.setPointSize(pf.pointSize() + 4)
+        pf.setBold(True)
+        self.preview.setFont(pf)
+        self.preview.setWordWrap(True)
+        lay.addWidget(self.preview)
         self.trigger, self.action, self.target = QComboBox(), QComboBox(), QComboBox()
-        self.trigger.addItems(interact.TRIGGERS)
-        self.action.addItems(interact.ACTIONS)
+        for combo, names, cur in ((self.trigger, self.TRIGGER_NAMES, rule['trigger']), (self.action, self.ACTION_NAMES, rule['action'])):
+            for k, label in names.items():
+                combo.addItem(label, k)
+            combo.setCurrentIndex(combo.findData(cur))
         names = [l.name for l in doc.layers]
         self.target.addItems(names + ([rule['target']] if rule.get('target') and rule['target'] not in names else []))
-        self.trigger.setCurrentText(rule['trigger'])
-        self.action.setCurrentText(rule['action'])
         self.target.setCurrentText(rule.get('target', ''))
         self.w = {}
         for k in ('ms', 'x', 'y', 'w', 'h', 'radius', 'tx', 'ty', 'frame'):
@@ -856,39 +873,86 @@ class RuleDialog(QDialog):
         self.w['tag'].addItems(['(none)'] + [t.name for t in doc.tags])
         if p.get('tag') in [t.name for t in doc.tags]:
             self.w['tag'].setCurrentText(p['tag'])
-        form.addRow('When', self.trigger)
-        form.addRow('Do', self.action)
+        when, do, on = QFormLayout(), QFormLayout(), QFormLayout()
+        self.sections = []
+        for title, hint, form, head in (
+                ('When', 'What sets the rule off. Use ⌖ to drag an area on the canvas.', when, ('Trigger', self.trigger)),
+                ('Do', 'What happens when it does.', do, ('Action', self.action)),
+                ('On', 'The layer or frame tag it affects.', on, None)):
+            h = QLabel(title)
+            h.setObjectName('heading')
+            t = QLabel(hint)
+            t.setObjectName('hint')
+            t.setWordWrap(True)
+            box = QWidget()
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(0, 0, 0, 0)
+            bl.addWidget(h)
+            bl.addWidget(t)
+            bl.addLayout(form)
+            lay.addWidget(box)
+            self.sections.append(box)
+            if head:
+                form.addRow(*head)
         self.target_row = (QLabel('Layer'), self.target)
-        form.addRow(*self.target_row)
+        on.addRow(*self.target_row)
         self.rows = {}
         for k, w in self.w.items():
             lab = QLabel(self.LABELS[k])
-            form.addRow(lab, w)
-            self.rows[k] = (lab, w)
-        self.preview = QLabel()
-        self.preview.setObjectName('hint')
-        self.preview.setWordWrap(True)
-        lay.addWidget(self.preview)
+            cell = w
+            if k in self.PICK:
+                b = QPushButton('⌖ Pick on canvas')
+                b.setToolTip('Hides this dialog; drag on the canvas' if len(self.PICK[k]) == 4 else 'Hides this dialog; click a cell on the canvas')
+                b.setStyleSheet('padding: 2px 10px')
+                b.setEnabled(self.canvas is not None)
+                b.clicked.connect(lambda _=False, ks=self.PICK[k]: self.pick(ks))
+                cell = row_of(w, b)
+            (when if k in ('ms', 'key', *self.RECT) else on if k == 'tag' else do).addRow(lab, cell)
+            self.rows[k] = (lab, cell)
+        lay.addStretch()
         ok_cancel(self, lay)
-        self.trigger.currentTextChanged.connect(self.sync)
-        self.action.currentTextChanged.connect(self.sync)
+        self.trigger.currentIndexChanged.connect(self.sync)
+        self.action.currentIndexChanged.connect(self.sync)
         for w in (self.target, *self.w.values()):
             for sig in ('currentTextChanged', 'valueChanged', 'textChanged'):
                 if hasattr(w, sig):
                     getattr(w, sig).connect(self.sync)
+        self.finished.connect(lambda _: self.highlight([]))
         self.sync()
 
     def shown(self):
-        return self.SHOWN.get(self.trigger.currentText(), []) + self.SHOWN.get(self.action.currentText(), [])
+        return self.SHOWN.get(self.trigger.currentData(), []) + self.SHOWN.get(self.action.currentData(), [])
 
     def sync(self):
         shown = self.shown()
         for k, ws in self.rows.items():
             for w in ws:
                 w.setVisible(k in shown)
+        needs = self.action.currentData() in self.NEEDS_TARGET
         for w in self.target_row:
-            w.setVisible(self.action.currentText() in self.NEEDS_TARGET)
+            w.setVisible(needs)
+        self.sections[2].setVisible(needs or 'tag' in shown)
         self.preview.setText(interact.explain(self.rule()))
+        p = self.rule()['params']
+        self.highlight(([(p['x'], p['y'], p['w'], p['h'])] if 'x' in p else []) +
+                       ([(p['tx'], p['ty'], max(1, len(p.get('text', ''))), 1)] if 'tx' in p else []))
+
+    def highlight(self, rects):
+        if self.canvas:
+            self.canvas.rule_hl = rects
+            self.canvas.update()
+
+    def pick(self, keys):
+        """Collapse like Excel's range picker: hide, let the canvas collect a drag, then come back filled in."""
+        QWidget.setVisible(self, False)  # QDialog.hide() would end exec()
+        self.canvas.start_pick(len(keys) == 2, lambda r: self.picked(keys, r))
+
+    def picked(self, keys, r):
+        for k, v in zip(keys, r or ()):
+            self.w[k].setValue(v)
+        QWidget.setVisible(self, True)
+        self.raise_()
+        self.activateWindow()
 
     def rule(self):
         params = {}
@@ -899,6 +963,6 @@ class RuleDialog(QDialog):
                 v -= 1
             if v not in ('', '(none)'):
                 params[k] = v
-        a = self.action.currentText()
-        return {'trigger': self.trigger.currentText(), 'target': self.target.currentText() if a in self.NEEDS_TARGET else '',
+        a = self.action.currentData()
+        return {'trigger': self.trigger.currentData(), 'target': self.target.currentText() if a in self.NEEDS_TARGET else '',
                 'action': a, 'params': params}

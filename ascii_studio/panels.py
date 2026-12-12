@@ -989,6 +989,9 @@ class RulesPanel(QWidget):
             top.addWidget(button('?', help, 'How rules work'))
         lay.addLayout(top)
         self.list = QListWidget()
+        self.list.setWordWrap(True)
+        self.list.setStyleSheet('QListWidget { font-size: 15px; } QListWidget::item { padding: 8px 6px; }')
+        self.list.setToolTip('Double-click a rule to edit it')
         self.list.itemDoubleClicked.connect(lambda _: self.edit())
         lay.addWidget(self.list, 1)
         if play:
@@ -998,15 +1001,18 @@ class RulesPanel(QWidget):
         ed.structureChanged.connect(self.refresh)
         self.refresh()
 
+    def sizeHint(self):
+        return QSize(380, 400)
+
     def refresh(self):
         i = self.list.currentRow()
         self.list.clear()
         for r in self.ed.doc.rules:
-            self.list.addItem(interact.describe(r))
+            self.list.addItem(interact.explain(r))
         self.list.setCurrentRow(min(i, self.list.count() - 1))
 
     def ask(self, rule=None):
-        dlg = RuleDialog(self.window(), self.ed.doc, rule)
+        dlg = RuleDialog(self.window(), self.ed.doc, rule, None if rule else self.ed.selection)
         return dlg.rule() if dlg.exec() else None
 
     def add(self):

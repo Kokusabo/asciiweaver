@@ -96,6 +96,7 @@ class MainWindow(QMainWindow):
         state = self.settings.value('state')
         if state is None or not self.restoreState(state):
             self.resizeDocks([self.docks['chars'], self.docks['layers']], [250, 470], Qt.Vertical)
+            self.resizeDocks([self.docks['rules']], [380], Qt.Horizontal)
         self.update_title()
         if not (path and self.open_path(path)) and self.pref('show_start'):
             self.show_start(True)

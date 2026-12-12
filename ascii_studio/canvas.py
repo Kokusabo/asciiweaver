@@ -135,6 +135,8 @@ class CanvasWidget(QWidget):
         self.pan_from = None
         self.last_cell = None
         self.hover_cell = None
+        self.rule_hl = []  # cell rects the open rule dialog outlines
+        self.pick = None  # {'point', 'done', 'a', 'b'} while the rule dialog collects a drag
         self.rt = self.rt_grid = None  # interact.Runtime and its latest grid while Interactive Play runs
         self.rt_timer = QTimer(self, interval=33, timeout=self.rt_tick)
         self.rt_clock = QElapsedTimer()
@@ -198,6 +200,28 @@ class CanvasWidget(QWidget):
     def moveEvent(self, ev):
         self.viewChanged.emit()
 
+    # ---- pick mode (rule dialog) ----
+    def start_pick(self, point, done):
+        self.pick = {'point': point, 'done': done, 'a': None, 'b': None}
+        self.setFocus()
+        self.update()
+
+    def pick_rect(self):
+        a, b = self.pick['a'], self.pick['b']
+        if not a:
+            return None
+        x, y = min(a[0], b[0]), min(a[1], b[1])
+        return x, y, abs(a[0] - b[0]) + 1, abs(a[1] - b[1]) + 1
+
+    def pick_cell(self, pos):
+        x, y = self.cell_at(pos)
+        return max(0, min(self.ed.doc.w - 1, x)), max(0, min(self.ed.doc.h - 1, y))
+
+    def end_pick(self, rect):
+        done, point, end, self.pick = self.pick['done'], self.pick['point'], self.pick['b'], None
+        self.update()
+        done(end if rect and point else rect)
+
     # ---- interactive play ----
     def start_play(self):
         self.ed.flush()
@@ -259,6 +283,24 @@ class CanvasWidget(QWidget):
             self._dashed(p, *ed.selection, QColor('#ffffff'))
         elif ed.selection:
             self._outline(p, ed.sel_mask, cols, rows)
+        for x, y, w, h in ([self.pick_rect()] if self.pick and self.pick_rect() else self.rule_hl):
+            p.fillRect(x * cw, y * chh, w * cw, h * chh, QColor(255, 176, 0, 60))
+            p.setPen(QPen(QColor('#ffb000'), 2))
+            p.drawRect(QRect(x * cw, y * chh, w * cw - 1, h * chh - 1))
+        if self.pick:
+            p.fillRect(0, 0, self.width(), 24, QColor(255, 176, 0))
+            p.setFont(QFont(self.font().family(), 10, QFont.Bold))
+            p.setPen(QColor(20, 20, 20))
+            p.drawText(8, 17, ('Click a cell' if self.pick['point'] else 'Drag to choose the area') + ' · Esc cancels')
+            r = self.pick_rect()
+            if r and self.hover_cell:
+                t = f'{r[2]}×{r[3]} at {r[0]},{r[1]}' if not self.pick['point'] else f'{r[0]},{r[1]}'
+                tw = QFontMetrics(p.font()).horizontalAdvance(t) + 10
+                tx, ty = (self.hover_cell[0] + 1) * cw + 6, (self.hover_cell[1] + 1) * chh + 6
+                p.fillRect(tx, ty, tw, 20, QColor(20, 20, 20, 230))
+                p.setPen(QColor('#ffb000'))
+                p.drawText(tx + 5, ty + 15, t)
+            p.setFont(self.font_)
         if self.hover_cell and not self.pan_from:  # faint crosshair along the hovered row and column
             hx, hy = self.hover_cell
             if 0 <= hx < doc.w and 0 <= hy < doc.h:
@@ -335,7 +377,7 @@ class CanvasWidget(QWidget):
 
     # ---- input ----
     def event(self, ev):
-        if self.rt and ev.type() == QEvent.ShortcutOverride:  # single-letter tool shortcuts must not eat key rules
+        if (self.rt or self.pick) and ev.type() == QEvent.ShortcutOverride:  # single-letter tool shortcuts must not eat key rules
             ev.accept()
             return True
         # While the text caret is live, typed letters must reach the tool, not the single-key shortcuts.
@@ -353,6 +395,10 @@ class CanvasWidget(QWidget):
             if ev.button() == Qt.LeftButton:
                 x, y = self.cell_at(ev.position())
                 self.rt_event('click', x=x, y=y)
+            return
+        if self.pick and ev.button() == Qt.LeftButton and not self.space:
+            self.pick['a'] = self.pick['b'] = self.pick_cell(ev.position())
+            self.update()
             return
         if ev.button() == Qt.MiddleButton or (ev.button() == Qt.LeftButton and self.space):
             self.pan_from = ev.globalPosition().toPoint()
@@ -385,6 +431,10 @@ class CanvasWidget(QWidget):
             self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().value() - d.x())
             self.scroll.verticalScrollBar().setValue(self.scroll.verticalScrollBar().value() - d.y())
             return
+        if self.pick:
+            if self.pick['a']:
+                self.pick['b'] = self.pick_cell(ev.position())
+            return
         tc = self.tool_cell(ev.position())
         if self.pressed and tc != self.last_cell:
             self.last_cell = tc
@@ -394,6 +444,11 @@ class CanvasWidget(QWidget):
     def mouseReleaseEvent(self, ev):
         if self.pan_from is not None and ev.button() in (Qt.MiddleButton, Qt.LeftButton):
             self.pan_from = None
+            return
+        if self.pick:
+            if self.pick['a'] and ev.button() == Qt.LeftButton:
+                self.pick['b'] = self.pick_cell(ev.position())
+                self.end_pick(self.pick_rect())
             return
         if self.pressed and ev.button() == Qt.LeftButton:
             self.pressed = False
@@ -419,6 +474,10 @@ class CanvasWidget(QWidget):
                 self.stop_play()
             elif len(ev.text()) == 1 and ev.text().isprintable():
                 self.rt_event('key', ch=ev.text())
+            return
+        if self.pick:
+            if ev.key() == Qt.Key_Escape:
+                self.end_pick(None)
             return
         if self.tool and self.tool.key_event(ev):
             self.update()

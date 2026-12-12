@@ -15,17 +15,6 @@ def rnd(v):
     return math.floor(v + 0.5)  # Python's round() is banker's; JS and C# must agree
 
 
-def describe(r):
-    p, t = r.get('params', {}), r.get('target', '')
-    when = {'timer': f'every {p.get("ms", 1000)} ms', 'key': f'key "{p.get("key", "")}"',
-            'hover': f'hovering ({p.get("x", 0)},{p.get("y", 0)} {p.get("w", 1)}x{p.get("h", 1)})',
-            'click': f'click ({p.get("x", 0)},{p.get("y", 0)} {p.get("w", 1)}x{p.get("h", 1)})'}.get(
-        r['trigger'], LABELS[r['trigger']])
-    what = r['action'].replace('_', ' ')
-    obj = t or p.get('tag', '')
-    return f'When {when} → {what}' + (f' {obj}' if obj else '') + (f' "{p["text"]}"' if r['action'] == 'set_text' else '')
-
-
 def explain(r):
     """One plain-English sentence for a rule, shown live in the rule editor."""
     p, t = r.get('params', {}), r.get('target') or '(no layer)'

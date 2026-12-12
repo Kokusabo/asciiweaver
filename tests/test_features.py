@@ -1560,8 +1560,8 @@ class TestB5(Base):
     def test_rule_dialog_values(self):
         from ascii_studio.dialogs import RuleDialog
         d = RuleDialog(self.w, self.ed.doc)
-        d.trigger.setCurrentText('hover')
-        d.action.setCurrentText('set_text')
+        d.trigger.setCurrentIndex(d.trigger.findData('hover'))
+        d.action.setCurrentIndex(d.action.findData('set_text'))
         d.w['x'].setValue(3)
         d.w['text'].setText('hi')
         d.w['tx'].setValue(2)
@@ -1569,12 +1569,66 @@ class TestB5(Base):
         self.assertEqual(r, {'trigger': 'hover', 'target': 'Background', 'action': 'set_text',
                              'params': {'x': 3, 'y': 0, 'w': 4, 'h': 3, 'tx': 2, 'ty': 0, 'text': 'hi'}})
         self.assertFalse(d.rows['text'][1].isHidden())
-        d.action.setCurrentText('goto_frame')
+        d.action.setCurrentIndex(d.action.findData('goto_frame'))
         self.assertTrue(d.rows['text'][1].isHidden())
         self.assertEqual(d.rule()['target'], '')                      # goto_frame has no layer
         d.w['frame'].setValue(1)
         self.assertEqual(d.rule()['params']['frame'], 0)              # shown 1-based, stored 0-based
         fileio.doc_from_dict(dict(fileio.doc_to_dict(self.ed.doc), rules=[r]))  # what the form makes always loads
+
+    def drag(self, a, b):
+        QTest.mousePress(self.c, Qt.LeftButton, Qt.NoModifier, QPoint(int((a[0] + .5) * self.c.cw), int((a[1] + .5) * self.c.chh)))
+        QTest.mouseMove(self.c, QPoint(int((b[0] + .5) * self.c.cw), int((b[1] + .5) * self.c.chh)))
+        QTest.mouseRelease(self.c, Qt.LeftButton, Qt.NoModifier, QPoint(int((b[0] + .5) * self.c.cw), int((b[1] + .5) * self.c.chh)))
+
+    def hover_dialog(self, sel=None):
+        from ascii_studio.dialogs import RuleDialog
+        d = RuleDialog(self.w, self.ed.doc, None, sel)
+        d.trigger.setCurrentIndex(d.trigger.findData('hover'))
+        return d
+
+    def test_pick_fills_region_without_undo(self):
+        d, undo = self.hover_dialog(), self.ed.undo_group.activeStack().index()
+        d.show()
+        d.pick(['x', 'y', 'w', 'h'])
+        self.assertTrue(d.isHidden())
+        self.assertEqual(self.c.rule_hl, [(0, 0, 4, 3)])
+        self.drag((5, 4), (2, 6))
+        self.assertTrue(d.isVisible())
+        self.assertEqual([d.w[k].value() for k in 'xywh'], [2, 4, 4, 3])
+        self.assertEqual(d.rule()['params'], {'x': 2, 'y': 4, 'w': 4, 'h': 3, 'radius': 2})
+        self.assertIsNone(self.c.pick)
+        self.assertEqual(self.ed.undo_group.activeStack().index(), undo)
+        self.assertFalse(self.ed.dirty if hasattr(self.ed, 'dirty') else False)
+        d.pick(['tx', 'ty'])
+        self.drag((7, 8), (9, 9))
+        self.assertEqual((d.w['tx'].value(), d.w['ty'].value()), (9, 9))
+        d.close()
+        self.assertEqual(self.c.rule_hl, [])
+
+    def test_pick_escape_cancels(self):
+        d = self.hover_dialog()
+        d.show()
+        d.pick(['x', 'y', 'w', 'h'])
+        QTest.mousePress(self.c, Qt.LeftButton, Qt.NoModifier, QPoint(50, 50))
+        QTest.keyClick(self.c, Qt.Key_Escape)
+        self.assertIsNone(self.c.pick)
+        self.assertTrue(d.isVisible())
+        self.assertEqual(d.rule()['params'], {'x': 0, 'y': 0, 'w': 4, 'h': 3, 'radius': 2})
+        d.close()
+
+    def test_rule_prefill_and_hidden_fields(self):
+        d = self.hover_dialog((3, 2, 5, 6))
+        self.assertEqual([d.w[k].value() for k in 'xywh'], [3, 2, 5, 6])
+        d.show()
+        self.assertTrue(all(d.rows[k][1].isVisible() for k in 'xywh'))
+        for t, hidden in (('timer', 'xywh'), ('key', 'xywh'), ('start', 'xywh')):
+            d.trigger.setCurrentIndex(d.trigger.findData(t))
+            self.assertTrue(all(d.rows[k][1].isHidden() for k in hidden), t)
+        d.action.setCurrentIndex(d.action.findData('goto_frame'))
+        self.assertTrue(d.rows['frame'][1].isVisible() and d.sections[2].isHidden() and d.target_row[1].isHidden())
+        self.assertTrue(d.rows['radius'][1].isHidden())
+        d.close()
 
     def test_rules_panel_ops_undo(self):
         ed, doc = self.ed, self.ed.doc
@@ -1582,8 +1636,8 @@ class TestB5(Base):
         self.edit_with('add', dict(self.RULE))
         self.edit_with('add', {'trigger': 'key', 'target': 'Background', 'action': 'toggle_layer', 'params': {'key': 'x'}})
         self.assertEqual(self.panel().list.count(), 2)
-        self.assertEqual(self.panel().list.item(0).text(), 'When the mouse moves → look at Background')
-        self.assertEqual(self.panel().list.item(1).text(), 'When key "x" → toggle layer Background')
+        self.assertEqual(self.panel().list.item(0).text(), 'When the mouse moves, the layer Background looks at the cursor (up to 2 cells).')
+        self.assertEqual(self.panel().list.item(1).text(), 'When you press "x", the layer Background appears or disappears.')
         self.panel().list.setCurrentRow(1)
         self.panel().move(-1)
         self.assertEqual([r['trigger'] for r in doc.rules], ['key', 'mouse_move'])
@@ -1752,9 +1806,9 @@ class TestGuide(Base):
         d = RuleDialog(self.w, self.ed.doc)
         self.assertEqual(d.preview.text(), 'When the mouse moves, the layer Background looks at the cursor (up to 2 cells).')
         d.w['radius'].setValue(5)
-        d.trigger.setCurrentText('timer')
+        d.trigger.setCurrentIndex(d.trigger.findData('timer'))
         d.w['ms'].setValue(3500)
-        d.action.setCurrentText('toggle_layer')
+        d.action.setCurrentIndex(d.action.findData('toggle_layer'))
         self.assertEqual(d.preview.text(), 'Every 3.5 seconds, the layer Background appears or disappears.')
 
     def test_eye_plays_with_real_mouse_input(self):  # user report: the pupil did not move
