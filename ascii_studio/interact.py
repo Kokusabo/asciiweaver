@@ -56,8 +56,8 @@ class Runtime:
             p, t = r.get('params', {}), r['trigger']
             if t == 'mouse_move' and kind == 'move':
                 self._do(r)
-            elif t in ('hover', 'leave') and kind == 'move':
-                inside = self._hit(p)
+            elif t in ('hover', 'leave') and kind in ('move', 'out'):  # 'out': cursor left the canvas
+                inside = kind == 'move' and self._hit(p)
                 if inside != self.inside[i] and inside == (t == 'hover'):  # a transition into the wanted state
                     self._do(r)
                 self.inside[i] = inside

@@ -42,7 +42,7 @@ function tick(dt){R.forEach((r,i)=>{if(r.trigger==='timer'){const ms=gp(P(r),'ms
 function ev(kind,d){d=d||{};if(kind==='tick')tick(d.dt||0);else if(kind==='move'||kind==='click'){mx=d.x;my=d.y;}
  R.forEach((r,i)=>{const p=P(r),t=r.trigger;
   if(t==='mouse_move'&&kind==='move')act(r);
-  else if((t==='hover'||t==='leave')&&kind==='move'){const h=hit(p);if(h!==ins[i]&&h===(t==='hover'))act(r);ins[i]=h;}
+  else if((t==='hover'||t==='leave')&&(kind==='move'||kind==='out')){const h=kind==='move'&&hit(p);if(h!==ins[i]&&h===(t==='hover'))act(r);ins[i]=h;}
   else if(t==='click'&&kind==='click'&&hit(p))act(r);
   else if(t==='key'&&kind==='key'&&d.ch===p.key)act(r);});}
 function cells(){const N=W*H,gs=L.map((l,i)=>{const g=G[src[i]!==undefined?src[i]:f][i],o=off[i]||[0,0],ox=Math.floor(o[0]+0.5),oy=Math.floor(o[1]+0.5);
@@ -64,6 +64,7 @@ if(pre){let last='',t0=performance.now();
  const draw=()=>{const h=html();if(h!==last){pre.innerHTML=h;last=h;}},cell=e=>{const r=pre.getBoundingClientRect();
   return {x:Math.floor((e.clientX-r.left)/(r.width/W)),y:Math.floor((e.clientY-r.top)/(r.height/H))};};
  document.addEventListener('mousemove',e=>{ev('move',cell(e));draw();});
+ document.documentElement.addEventListener('mouseleave',()=>{ev('out',{});draw();});
  document.addEventListener('click',e=>{ev('click',cell(e));draw();});
  document.addEventListener('keydown',e=>{if(e.key.length===1){ev('key',{ch:e.key});draw();}});
  setInterval(()=>{const n=performance.now();ev('tick',{dt:Math.min(n-t0,250)});t0=n;draw();},33);draw();}
@@ -119,8 +120,8 @@ class Runtime:
             p, t = r.get('params', {}), r['trigger']
             if t == 'mouse_move' and kind == 'move':
                 s.do(r)
-            elif t in ('hover', 'leave') and kind == 'move':
-                h = s.hit(p)
+            elif t in ('hover', 'leave') and kind in ('move', 'out'):
+                h = kind == 'move' and s.hit(p)
                 if h != s.inside[i] and h == (t == 'hover'):
                     s.do(r)
                 s.inside[i] = h
@@ -396,7 +397,7 @@ void Ev(string kind, string ch = "") {
     for (int i = 0; i < R.Count; i++) {
         var r = R[i]!; string t = (string)r["trigger"]!;
         if (t == "mouse_move" && kind == "move") Act(r);
-        else if ((t == "hover" || t == "leave") && kind == "move") { bool h = Hit(r); if (h != ins[i] && h == (t == "hover")) Act(r); ins[i] = h; }
+        else if ((t == "hover" || t == "leave") && (kind == "move" || kind == "out")) { bool h = kind == "move" && Hit(r); if (h != ins[i] && h == (t == "hover")) Act(r); ins[i] = h; }
         else if (t == "click" && kind == "click" && Hit(r)) Act(r);
         else if (t == "key" && kind == "key" && HasP(r, "key") && Ps(r, "key") == ch) Act(r);
     }

@@ -456,6 +456,8 @@ class CanvasWidget(QWidget):
             self.update()
 
     def leaveEvent(self, ev):
+        if self.rt:  # a fast exit skips any move outside the area, so 'leave' rules need this
+            self.rt_event('out')
         self.hover_cell = None
         self.update()
 

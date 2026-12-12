@@ -793,6 +793,11 @@ class TestInteract(unittest.TestCase):
         self.assertEqual(on(), (False, False))          # second leave rule fired on its own area
         self.assertIn('leaves', interact.explain(d.rules[1]))
         fileio.doc_from_dict(dict(fileio.doc_to_dict(d), rules=d.rules))
+        rt.event('move', x=3, y=3)                      # inside, then the cursor exits the canvas directly
+        self.assertEqual(on()[1], True)
+        rt.event('out')
+        self.assertEqual(on()[1], False)
+        self.assertEqual((rt.mx, rt.my), (3, 3))        # 'out' must not move the cursor (look_at stays put)
 
     def test_hover_click_hit_tests(self):
         d = mk([rule('hover', 'toggle_layer', 'Back', x=2, y=2, w=3, h=3), rule('click', 'toggle_layer', 'Pupil', x=10, y=0, w=2, h=2)])
